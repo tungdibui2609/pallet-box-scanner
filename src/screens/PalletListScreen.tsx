@@ -143,6 +143,23 @@ export default function PalletListScreen({
   // Local pending pallets
   const [pallets, setPallets] = useState<Pallet[]>([]);
   const [loading, setLoading] = useState(false);
+  const [currentUserName, setCurrentUserName] = useState<string | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    AsyncStorage.getItem('auth_user_profile')
+      .then((raw) => {
+        if (!mounted || !raw) return;
+        try {
+          const u = JSON.parse(raw);
+          setCurrentUserName(u.full_name || u.email || null);
+        } catch {}
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [isActive]);
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [isSyncingAll, setIsSyncingAll] = useState(false);
 
@@ -1652,7 +1669,7 @@ export default function PalletListScreen({
                 const prodDateText = item.production_date || queueMatch?.decoded_json?.rawMaterialDateStr;
                 const regionText = item.region || queueMatch?.decoded_json?.provinceName;
                 const weightPerBox = item.box_weight || queueMatch?.box_weight || (item.scanned_qty > 0 && item.total_weight ? Math.round(item.total_weight / item.scanned_qty) : 20);
-                const senderName = (item as any).created_by_name || queueMatch?.created_by_name || 'Kho';
+                const senderName = (item as any).created_by_name || queueMatch?.created_by_name || currentUserName || 'Kho';
 
                 return (
                   <TouchableOpacity
@@ -2186,7 +2203,7 @@ export default function PalletListScreen({
                       <View style={styles.palletCardFooter}>
                         <View style={{ flex: 1 }}>
                           <Text style={{ color: '#cbd5e1', fontSize: 11 }}>
-                            Người gửi: <Text style={{ color: '#fff', fontWeight: '600' }}>{item.created_by_name || 'Kho'}</Text>
+                            Người gửi: <Text style={{ color: '#fff', fontWeight: '600' }}>{item.created_by_name || currentUserName || 'Kho'}</Text>
                           </Text>
                         </View>
                         <TouchableOpacity
@@ -2295,7 +2312,7 @@ export default function PalletListScreen({
 
                       <View style={{ marginTop: 2 }}>
                         <Text style={{ color: '#cbd5e1', fontSize: 11 }}>
-                          Người gửi: <Text style={{ color: '#fff', fontWeight: '600' }}>{group.created_by_name || 'Kho'}</Text>
+                          Người gửi: <Text style={{ color: '#fff', fontWeight: '600' }}>{group.created_by_name || currentUserName || 'Kho'}</Text>
                         </Text>
                       </View>
                     </View>
@@ -2565,7 +2582,7 @@ export default function PalletListScreen({
 
                           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                             <Text style={{ color: '#94a3b8', fontSize: 11 }}>
-                              Người gửi: <Text style={{ color: '#cbd5e1' }}>{item.created_by_name || 'Kho'}</Text>
+                              Người gửi: <Text style={{ color: '#cbd5e1' }}>{item.created_by_name || currentUserName || 'Kho'}</Text>
                             </Text>
                             {item.pallet_notes ? (
                               <Text style={{ color: '#94a3b8', fontSize: 11 }} numberOfLines={1}>
@@ -2699,7 +2716,7 @@ export default function PalletListScreen({
                       {/* Hàng dưới cùng của thẻ gom: Người gửi */}
                       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 2 }}>
                         <Text style={{ color: '#94a3b8', fontSize: 11 }}>
-                          Người gửi: <Text style={{ color: '#cbd5e1' }}>{group.created_by_name || 'Kho'}</Text>
+                          Người gửi: <Text style={{ color: '#cbd5e1' }}>{group.created_by_name || currentUserName || 'Kho'}</Text>
                         </Text>
                         {group.pallet_notes ? (
                           <Text style={{ color: '#94a3b8', fontSize: 11 }} numberOfLines={1}>

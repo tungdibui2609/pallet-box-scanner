@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
-  View, Text, StyleSheet, TouchableOpacity, ScrollView,
+  View, Text, StyleSheet, TouchableOpacity, ScrollView, StatusBar,
   Alert, Modal, TextInput, ActivityIndicator, Vibration, Animated, Platform, AppState, NativeModules, Image,
   KeyboardAvoidingView, TouchableWithoutFeedback, Keyboard
 } from 'react-native';
@@ -22,7 +22,14 @@ import {
   updatePalletTagAndNotes, resetPalletBoxes, getDb
 } from '../services/database';
 import { parseStampText, decodeStamp } from '../services/stampParser';
-import { syncStampDictionariesFromSupabase, getSupabaseClient } from '../services/supabase';
+import {
+  syncStampDictionariesFromSupabase,
+  getSupabaseClient,
+  fetchPalletScanHistory,
+  PalletScanHistoryItem,
+  fetchStampProductAliases,
+  StampProductAliasEntry,
+} from '../services/supabase';
 import {
   submitStampPhotoToQueue,
   fetchRecentStampQueue,
@@ -43,7 +50,7 @@ import {
   subscribeStampPureVoiceMode,
 } from '../services/appSettings';
 import { getNextSTT } from '../utils/numberUtils';
-import { suggestLine1Fixes, suggestLine2Fixes, diagnoseLine2Errors } from '../utils/stampSmartSuggest';
+import { suggestLine1Fixes, suggestLine2Fixes, diagnoseLine2Errors, searchStampCodesByAlias } from '../utils/stampSmartSuggest';
 
 let VolumeManager: any = null;
 if (NativeModules && NativeModules.VolumeManager) {
@@ -850,10 +857,49 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
   const [sendBoxWeight, setSendBoxWeight] = useState('20');
   const [isSendingToWeb, setIsSendingToWeb] = useState(false);
 
-  // Lịch sử gửi dấu lên Web Mẹ
+  // Lịch sử các Pallet đã tạo / gửi lên Server (có lọc thời gian & nhân viên)
   const [isQueueHistoryModal, setIsQueueHistoryModal] = useState(false);
-  const [queueHistory, setQueueHistory] = useState<StampQueueItemMobile[]>([]);
+  const [palletHistory, setPalletHistory] = useState<PalletScanHistoryItem[]>([]);
+  const [historyDaysFilter, setHistoryDaysFilter] = useState<1 | 3 | 7 | 0>(1);
+  const [historyCreatorFilter, setHistoryCreatorFilter] = useState<string>('ALL');
+  const [showHistoryStats, setShowHistoryStats] = useState(false);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [currentUserName, setCurrentUserName] = useState<string | null>(null);
   const [isLoadingQueueHistory, setIsLoadingQueueHistory] = useState(false);
+
+  // Danh mục bắc cầu Tên viết tắt (aliases) -> Mã Dòng 1 (special_12)
+  const [stampProductAliases, setStampProductAliases] = useState<StampProductAliasEntry[]>([]);
+
+  useEffect(() => {
+    let mounted = true;
+    const CACHE_KEY = 'stamp_product_aliases_cache_v1';
+
+    async function loadAliases() {
+      try {
+        const cached = await AsyncStorage.getItem(CACHE_KEY);
+        if (mounted && cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setStampProductAliases(parsed);
+          }
+        }
+      } catch {}
+
+      try {
+        const storedSys = await AsyncStorage.getItem('config_system_code');
+        const list = await fetchStampProductAliases(storedSys || 'KHO_DONG_LANH');
+        if (mounted && list.length > 0) {
+          setStampProductAliases(list);
+          AsyncStorage.setItem(CACHE_KEY, JSON.stringify(list)).catch(() => {});
+        }
+      } catch {}
+    }
+
+    loadAliases();
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   // ── Lắng nghe Realtime Web Mẹ duyệt Pallet con dấu ───────────
   useEffect(() => {
@@ -1896,18 +1942,121 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     }
   }
 
-  async function handleOpenQueueHistory() {
-    setIsQueueHistoryModal(true);
+  async function loadPalletHistory(days: 1 | 3 | 7 | 0 = historyDaysFilter) {
     setIsLoadingQueueHistory(true);
     try {
-      const list = await fetchRecentStampQueue();
-      setQueueHistory(list);
+      const [storedSys, rawUser] = await Promise.all([
+        AsyncStorage.getItem('config_system_code'),
+        AsyncStorage.getItem('auth_user_profile'),
+      ]);
+      if (rawUser) {
+        try {
+          const u = JSON.parse(rawUser);
+          setCurrentUserId(u.id || null);
+          setCurrentUserName(u.full_name || u.email || null);
+        } catch {}
+      }
+      const systemCode = storedSys || 'KHO_DONG_LANH';
+      const list = await fetchPalletScanHistory(systemCode, days, 150);
+      setPalletHistory(list);
     } catch (err: any) {
-      Alert.alert('Lỗi', 'Không thể tải lịch sử gửi: ' + err.message);
+      Alert.alert('Lỗi', 'Không thể tải lịch sử Pallet: ' + (err?.message || 'Lỗi mạng'));
     } finally {
       setIsLoadingQueueHistory(false);
     }
   }
+
+  async function handleOpenQueueHistory() {
+    setIsQueueHistoryModal(true);
+    await loadPalletHistory(historyDaysFilter);
+  }
+
+  const historyCreatorOptions = useMemo(() => {
+    const names = new Set<string>();
+    palletHistory.forEach((item) => {
+      if (item.created_by_name && item.created_by_name !== 'Không rõ') {
+        names.add(item.created_by_name);
+      }
+    });
+    return Array.from(names);
+  }, [palletHistory]);
+
+  const filteredPalletHistory = useMemo(() => {
+    if (historyCreatorFilter === 'ALL') return palletHistory;
+    if (historyCreatorFilter === 'ME') {
+      return palletHistory.filter(
+        (it) =>
+          (currentUserId && it.created_by === currentUserId) ||
+          (currentUserName && it.created_by_name === currentUserName)
+      );
+    }
+    return palletHistory.filter((it) => it.created_by_name === historyCreatorFilter);
+  }, [palletHistory, historyCreatorFilter, currentUserId, currentUserName]);
+
+  const palletHistoryStats = useMemo(() => {
+    const totalPallets = filteredPalletHistory.length;
+    let approvedPallets = 0;
+    let pendingPallets = 0;
+    let totalBoxes = 0;
+    let totalWeight = 0;
+
+    const byProductMap = new Map<string, { name: string; pallets: number; boxes: number; weight: number }>();
+    const byCreatorMap = new Map<string, { name: string; userId: string | null; pallets: number; approved: number; pending: number; boxes: number; weight: number }>();
+    const byDeviceMap = new Map<string, { name: string; pallets: number; boxes: number; weight: number }>();
+
+    for (const item of filteredPalletHistory) {
+      const isApp = !!item.lot_id;
+      if (isApp) approvedPallets++;
+      else pendingPallets++;
+
+      const bCount = Number(item.box_count) || 0;
+      const wVal = Number(item.total_weight) || 0;
+      totalBoxes += bCount;
+      totalWeight += wVal;
+
+      const prodName = (item.product_name || 'Chưa rõ sản phẩm').trim();
+      const prevProd = byProductMap.get(prodName) || { name: prodName, pallets: 0, boxes: 0, weight: 0 };
+      prevProd.pallets += 1;
+      prevProd.boxes += bCount;
+      prevProd.weight += wVal;
+      byProductMap.set(prodName, prevProd);
+
+      const creatorName = (item.created_by_name || 'Không rõ').trim();
+      const prevCreator = byCreatorMap.get(creatorName) || {
+        name: creatorName,
+        userId: item.created_by || null,
+        pallets: 0,
+        approved: 0,
+        pending: 0,
+        boxes: 0,
+        weight: 0,
+      };
+      prevCreator.pallets += 1;
+      if (isApp) prevCreator.approved += 1;
+      else prevCreator.pending += 1;
+      prevCreator.boxes += bCount;
+      prevCreator.weight += wVal;
+      byCreatorMap.set(creatorName, prevCreator);
+
+      const devName = (item.device_platform || 'Khác / Chưa rõ').trim();
+      const prevDev = byDeviceMap.get(devName) || { name: devName, pallets: 0, boxes: 0, weight: 0 };
+      prevDev.pallets += 1;
+      prevDev.boxes += bCount;
+      prevDev.weight += wVal;
+      byDeviceMap.set(devName, prevDev);
+    }
+
+    return {
+      totalPallets,
+      approvedPallets,
+      pendingPallets,
+      totalBoxes,
+      totalWeight,
+      byProduct: Array.from(byProductMap.values()).sort((a, b) => b.pallets - a.pallets || b.boxes - a.boxes),
+      byCreator: Array.from(byCreatorMap.values()).sort((a, b) => b.pallets - a.pallets || b.boxes - a.boxes),
+      byDevice: Array.from(byDeviceMap.values()).sort((a, b) => b.pallets - a.pallets),
+    };
+  }, [filteredPalletHistory]);
 
   // ── Tạo Pallet mới ───────────────────────────────────────
   async function handleCreateNewPallet() {
@@ -2583,16 +2732,122 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                 const willCompletePallet = autoCompleteOnFull && boxes.length + countNum >= activePallet.target_qty;
                 const nextSttPreview = getNextSTT(activePallet.code);
 
+                const aliasByCode12 = new Map<string, StampProductAliasEntry>();
+                for (const a of stampProductAliases) {
+                  const d12 = (a.code || '').replace(/[^0-9]/g, '').slice(0, 12);
+                  if (d12.length === 12) aliasByCode12.set(d12, a);
+                }
+
                 const renderRecentLine1Dropdown = (
                   inputKey: string,
                   currentRaw: string,
                   onPick: (val: string) => void
                 ) => {
-                  if (activeSuggestInputKey !== inputKey && activeVoiceField !== inputKey) return null;
+                  const trimmedRaw = (currentRaw || '').trim();
+                  const hasLetters = /[a-zA-ZÀ-ỹ]/.test(trimmedRaw);
+                  if (activeSuggestInputKey !== inputKey && activeVoiceField !== inputKey && !hasLetters) return null;
+
+                  // CHẾ ĐỘ 1: Người dùng gõ tên viết tắt / tên SP (VD: "đô b", "dona c", "ri6"...) -> Bắc cầu ra mã Dòng 1
+                  if (hasLetters) {
+                    const aliasMatches = searchStampCodesByAlias(trimmedRaw, stampProductAliases, dictMap, l1Corpus);
+                    return (
+                      <View
+                        style={{
+                          marginTop: 6,
+                          padding: 8,
+                          borderRadius: 10,
+                          backgroundColor: isDark ? '#0b1526' : '#ecfdf5',
+                          borderWidth: 1,
+                          borderColor: isDark ? 'rgba(16, 185, 129, 0.55)' : '#6ee7b7',
+                          gap: 6,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <Text style={{ fontSize: 10.5, fontWeight: '800', color: isDark ? '#34d399' : '#047857' }}>
+                            🔍 Gợi ý theo tên viết tắt / SP ({aliasMatches.length} — chạm để điền mã):
+                          </Text>
+                          <TouchableOpacity
+                            onPress={() => setActiveSuggestInputKey(null)}
+                            style={{ paddingHorizontal: 6, paddingVertical: 1 }}
+                          >
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: '#94a3b8' }}>Ẩn ✕</Text>
+                          </TouchableOpacity>
+                        </View>
+                        {aliasMatches.length === 0 ? (
+                          <Text style={{ fontSize: 11, color: '#94a3b8', paddingVertical: 6, textAlign: 'center' }}>
+                            Không tìm thấy mã sản phẩm khớp với "{trimmedRaw}"
+                          </Text>
+                        ) : (
+                          <ScrollView
+                            style={{ maxHeight: 240 }}
+                            nestedScrollEnabled
+                            keyboardShouldPersistTaps="handled"
+                            showsVerticalScrollIndicator={false}
+                          >
+                            <View style={{ gap: 5 }}>
+                              {aliasMatches.map(m => (
+                                <TouchableOpacity
+                                  key={m.line1}
+                                  onPress={() => {
+                                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                    onPick(m.line1);
+                                    setActiveSuggestInputKey(null);
+                                  }}
+                                  style={{
+                                    width: '100%',
+                                    paddingHorizontal: 9,
+                                    paddingVertical: 6,
+                                    borderRadius: 8,
+                                    backgroundColor: isDark ? '#1e293b' : '#ffffff',
+                                    borderWidth: 1,
+                                    borderColor: isDark ? '#334155' : '#a7f3d0',
+                                  }}
+                                >
+                                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                                    <Text style={{ fontSize: 12.5, fontWeight: '900', color: isDark ? '#fbbf24' : '#b45309' }}>
+                                      {m.line1}
+                                    </Text>
+                                    {!!m.aliases && (
+                                      <Text
+                                        style={{
+                                          fontSize: 10,
+                                          fontWeight: '800',
+                                          color: isDark ? '#6ee7b7' : '#065f46',
+                                          backgroundColor: isDark ? 'rgba(16, 185, 129, 0.2)' : '#d1fae5',
+                                          paddingHorizontal: 6,
+                                          paddingVertical: 1.5,
+                                          borderRadius: 5,
+                                        }}
+                                        numberOfLines={1}
+                                      >
+                                        🏷️ {m.aliases}
+                                      </Text>
+                                    )}
+                                  </View>
+                                  {!!m.productTitle && (
+                                    <Text style={{ fontSize: 10.5, fontWeight: '600', color: isDark ? '#e2e8f0' : '#334155', marginTop: 2, lineHeight: 14 }}>
+                                      {m.productTitle}
+                                    </Text>
+                                  )}
+                                  {!!m.sku && (
+                                    <Text style={{ fontSize: 9.5, color: '#64748b', marginTop: 1 }}>
+                                      SKU: {m.sku}
+                                    </Text>
+                                  )}
+                                </TouchableOpacity>
+                              ))}
+                            </View>
+                          </ScrollView>
+                        )}
+                      </View>
+                    );
+                  }
+
+                  // CHẾ ĐỘ 2: Đang trống hoặc đang nhập/nói số -> hiện 10 mẫu Dòng 1 gần nhất
                   const cleanCur = sanitizeVoiceStampInput(currentRaw, true);
                   const curDigits = cleanCur.replace(/[^0-9]/g, '');
                   const seen = new Set<string>();
-                  const items: Array<{ line1: string; productTitle: string; tag?: string }> = [];
+                  const items: Array<{ line1: string; productTitle: string; aliases?: string; tag?: string }> = [];
 
                   const pushItem = (rawCode: string, rawTitle?: string, tag?: string) => {
                     if (items.length >= 10) return;
@@ -2602,12 +2857,13 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                     if (norm === cleanCur) return;
                     if (curDigits.length > 0 && curDigits.length < 12 && !digits.includes(curDigits)) return;
                     seen.add(norm);
-                    let title = (rawTitle || '').trim();
+                    const matchedAlias = aliasByCode12.get(digits.slice(0, 12));
+                    let title = (rawTitle || matchedAlias?.rule_name || matchedAlias?.product_name || '').trim();
                     if (!title) {
                       const d = decodeStamp(norm, '', dictMap, activeFormat);
                       title = d?.product_name_full || d?.special_12_name || '';
                     }
-                    items.push({ line1: norm, productTitle: title, tag });
+                    items.push({ line1: norm, productTitle: title, aliases: matchedAlias?.aliases || undefined, tag });
                   };
 
                   // 1. Ưu tiên cao nhất: vừa quét gần nhất (hôm nay + lịch sử + LOT đã tải về)
@@ -2676,25 +2932,42 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                                 borderColor: isDark ? '#334155' : '#fde68a',
                               }}
                             >
-                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
                                 <Text style={{ fontSize: 12, fontWeight: '900', color: isDark ? '#fbbf24' : '#b45309' }}>
                                   {it.line1}
                                 </Text>
-                                {it.tag && (
-                                  <Text
-                                    style={{
-                                      fontSize: 8.5,
-                                      fontWeight: '800',
-                                      color: isDark ? '#94a3b8' : '#64748b',
-                                      backgroundColor: isDark ? '#0f172a' : '#f1f5f9',
-                                      paddingHorizontal: 5,
-                                      paddingVertical: 1,
-                                      borderRadius: 4,
-                                    }}
-                                  >
-                                    {it.tag}
-                                  </Text>
-                                )}
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                                  {!!it.aliases && (
+                                    <Text
+                                      style={{
+                                        fontSize: 9,
+                                        fontWeight: '800',
+                                        color: isDark ? '#6ee7b7' : '#065f46',
+                                        backgroundColor: isDark ? 'rgba(16, 185, 129, 0.18)' : '#d1fae5',
+                                        paddingHorizontal: 5,
+                                        paddingVertical: 1,
+                                        borderRadius: 4,
+                                      }}
+                                    >
+                                      {it.aliases}
+                                    </Text>
+                                  )}
+                                  {it.tag && (
+                                    <Text
+                                      style={{
+                                        fontSize: 8.5,
+                                        fontWeight: '800',
+                                        color: isDark ? '#94a3b8' : '#64748b',
+                                        backgroundColor: isDark ? '#0f172a' : '#f1f5f9',
+                                        paddingHorizontal: 5,
+                                        paddingVertical: 1,
+                                        borderRadius: 4,
+                                      }}
+                                    >
+                                      {it.tag}
+                                    </Text>
+                                  )}
+                                </View>
                               </View>
                               {!!it.productTitle && (
                                 <Text style={{ fontSize: 10.5, fontWeight: '600', color: isDark ? '#e2e8f0' : '#334155', marginTop: 1.5, lineHeight: 14 }}>
@@ -2942,8 +3215,12 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                                 setActiveSuggestInputKey('line1');
                               }}
                               onChangeText={setManualLine1}
-                              onEndEditing={() => setManualLine1(sanitizeVoiceStampInput(manualLine1, true))}
-                              placeholder="Đọc 1 lèo 13 số (tự chèn -)"
+                              onEndEditing={() => {
+                                if (!/[a-zA-ZÀ-ỹ]/.test(manualLine1)) {
+                                  setManualLine1(sanitizeVoiceStampInput(manualLine1, true));
+                                }
+                              }}
+                              placeholder="Nhập mã số hoặc tên viết tắt (VD: đô b)..."
                               placeholderTextColor="#64748b"
                               keyboardType="default"
                               autoCorrect={false}
@@ -3124,11 +3401,13 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                                     onEndEditing={() =>
                                       setExtraLine1Rows(prev =>
                                         prev.map(x =>
-                                          x.id === row.id ? { ...x, value: sanitizeVoiceStampInput(x.value, true) } : x
+                                          x.id === row.id && !/[a-zA-ZÀ-ỹ]/.test(x.value)
+                                            ? { ...x, value: sanitizeVoiceStampInput(x.value, true) }
+                                            : x
                                         )
                                       )
                                     }
-                                    placeholder={`Nhập / nói Dòng 1 #${rIdx + 2}`}
+                                    placeholder={`Mã số hoặc tên viết tắt #${rIdx + 2}`}
                                     placeholderTextColor="#64748b"
                                     keyboardType="default"
                                     autoCorrect={false}
@@ -5829,31 +6108,193 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
         </View>
       </Modal>
 
-      {/* ── MODAL LỊCH SỬ GỬI DẤU LÊN WEB MẸ ──────────────────────── */}
+      {/* ── MODAL LỊCH SỬ TẠO PALLET (RỘNG TỐI ĐA + THỐNG KÊ ĐẦY ĐỦ) ── */}
       <Modal
         visible={isQueueHistoryModal}
         transparent
         animationType="slide"
         onRequestClose={() => setIsQueueHistoryModal(false)}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { maxHeight: '85%' }]}>
-            <View style={styles.modalHeader}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Ionicons name="time" size={20} color="#a5b4fc" />
-                <Text style={styles.modalTitle}>Lịch Sử Gửi Giải Mã</Text>
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(2, 6, 23, 0.82)',
+            paddingHorizontal: 8,
+            paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 28) + 6 : 44,
+            paddingBottom: Platform.OS === 'android' ? 56 : 24,
+          }}
+        >
+          <View
+            style={[
+              styles.modalCard,
+              {
+                flex: 1,
+                width: '100%',
+                maxWidth: '100%',
+                maxHeight: '100%',
+                padding: 14,
+              },
+            ]}
+          >
+            <View style={[styles.modalHeader, { marginBottom: 10 }]}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Ionicons name={showHistoryStats ? 'stats-chart' : 'time'} size={20} color="#38bdf8" />
+                <Text style={styles.modalTitle}>
+                  {showHistoryStats ? 'Thống Kê Tạo Pallet' : 'Lịch Sử Tạo Pallet'}
+                </Text>
               </View>
-              <TouchableOpacity onPress={() => setIsQueueHistoryModal(false)}>
-                <Ionicons name="close" size={20} color="#94a3b8" />
-              </TouchableOpacity>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <TouchableOpacity
+                  onPress={() => setShowHistoryStats((v) => !v)}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 8,
+                    backgroundColor: showHistoryStats ? '#0284c7' : '#1e293b',
+                    borderWidth: 1,
+                    borderColor: showHistoryStats ? '#38bdf8' : '#334155',
+                  }}
+                >
+                  <Ionicons
+                    name={showHistoryStats ? 'list' : 'stats-chart'}
+                    size={15}
+                    color={showHistoryStats ? '#ffffff' : '#38bdf8'}
+                  />
+                  <Text
+                    style={{
+                      color: showHistoryStats ? '#ffffff' : '#38bdf8',
+                      fontSize: 11,
+                      fontWeight: '800',
+                    }}
+                  >
+                    {showHistoryStats ? 'Danh sách' : 'Thống kê'}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => setIsQueueHistoryModal(false)}
+                  style={{ padding: 4 }}
+                >
+                  <Ionicons name="close" size={22} color="#94a3b8" />
+                </TouchableOpacity>
+              </View>
             </View>
 
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            {/* Bộ lọc thời gian: Hôm nay / 3 ngày / 7 ngày / Tất cả */}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+              {([
+                { label: 'Hôm nay', days: 1 as const },
+                { label: '3 ngày', days: 3 as const },
+                { label: '7 ngày', days: 7 as const },
+                { label: 'Tất cả', days: 0 as const },
+              ]).map((opt) => {
+                const active = historyDaysFilter === opt.days;
+                return (
+                  <TouchableOpacity
+                    key={opt.days}
+                    onPress={() => {
+                      setHistoryDaysFilter(opt.days);
+                      loadPalletHistory(opt.days);
+                    }}
+                    disabled={isLoadingQueueHistory}
+                    style={{
+                      flex: 1,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      alignItems: 'center',
+                      backgroundColor: active ? '#0284c7' : '#1e293b',
+                      borderWidth: 1,
+                      borderColor: active ? '#38bdf8' : '#334155',
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: active ? '#ffffff' : '#94a3b8',
+                        fontSize: 11,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            {/* Bộ lọc người tạo (nhân viên) */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={{ maxHeight: 32, marginBottom: 8 }}
+              contentContainerStyle={{ gap: 6, alignItems: 'center' }}
+            >
+              <TouchableOpacity
+                onPress={() => setHistoryCreatorFilter('ALL')}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  backgroundColor: historyCreatorFilter === 'ALL' ? '#312e81' : '#1e293b',
+                  borderWidth: 1,
+                  borderColor: historyCreatorFilter === 'ALL' ? '#818cf8' : '#334155',
+                }}
+              >
+                <Text style={{ color: historyCreatorFilter === 'ALL' ? '#e0e7ff' : '#94a3b8', fontSize: 11, fontWeight: '700' }}>
+                  Tất cả NV ({palletHistory.length})
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => setHistoryCreatorFilter('ME')}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  backgroundColor: historyCreatorFilter === 'ME' ? '#064e3b' : '#1e293b',
+                  borderWidth: 1,
+                  borderColor: historyCreatorFilter === 'ME' ? '#34d399' : '#334155',
+                }}
+              >
+                <Text style={{ color: historyCreatorFilter === 'ME' ? '#a7f3d0' : '#94a3b8', fontSize: 11, fontWeight: '700' }}>
+                  Của tôi
+                </Text>
+              </TouchableOpacity>
+
+              {historyCreatorOptions.map((creatorName) => {
+                const active = historyCreatorFilter === creatorName;
+                return (
+                  <TouchableOpacity
+                    key={creatorName}
+                    onPress={() => setHistoryCreatorFilter(creatorName)}
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 4,
+                      borderRadius: 999,
+                      backgroundColor: active ? '#312e81' : '#1e293b',
+                      borderWidth: 1,
+                      borderColor: active ? '#818cf8' : '#334155',
+                    }}
+                  >
+                    <Text style={{ color: active ? '#e0e7ff' : '#94a3b8', fontSize: 11, fontWeight: '700' }}>
+                      {creatorName}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
               <Text style={{ color: '#94a3b8', fontSize: 12 }}>
-                Các Pallet bạn đã chụp gửi lên hàng đợi ({queueHistory.length})
+                Hiển thị <Text style={{ color: '#f8fafc', fontWeight: '700' }}>{filteredPalletHistory.length}</Text> Pallet
+                {' · '}
+                <Text style={{ color: '#38bdf8', fontWeight: '700' }}>{palletHistoryStats.totalBoxes.toLocaleString('vi-VN')} thùng</Text>
+                {' · '}
+                <Text style={{ color: '#34d399', fontWeight: '700' }}>{palletHistoryStats.totalWeight.toLocaleString('vi-VN')} Kg</Text>
               </Text>
               <TouchableOpacity
-                onPress={handleOpenQueueHistory}
+                onPress={() => loadPalletHistory(historyDaysFilter)}
                 disabled={isLoadingQueueHistory}
                 style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 4, backgroundColor: '#1e293b', borderRadius: 6 }}
               >
@@ -5863,65 +6304,255 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
             </View>
 
             {isLoadingQueueHistory ? (
-              <View style={{ padding: 30, alignItems: 'center' }}>
+              <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
                 <ActivityIndicator size="small" color="#38bdf8" />
-                <Text style={{ color: '#94a3b8', fontSize: 12, marginTop: 8 }}>Đang tải hàng đợi...</Text>
+                <Text style={{ color: '#94a3b8', fontSize: 12, marginTop: 8 }}>Đang tải lịch sử Pallet...</Text>
               </View>
-            ) : queueHistory.length === 0 ? (
-              <View style={{ padding: 30, alignItems: 'center' }}>
-                <Ionicons name="file-tray-outline" size={36} color="#64748b" />
+            ) : filteredPalletHistory.length === 0 ? (
+              <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 }}>
+                <Ionicons name="file-tray-outline" size={38} color="#64748b" />
                 <Text style={{ color: '#94a3b8', fontSize: 13, marginTop: 8, textAlign: 'center' }}>
-                  Chưa có Pallet nào được gửi giải mã.
+                  {historyDaysFilter === 1
+                    ? 'Hôm nay chưa có Pallet nào được gửi lên.'
+                    : 'Không tìm thấy Pallet nào phù hợp bộ lọc.'}
                 </Text>
               </View>
+            ) : showHistoryStats ? (
+              /* ── MÀN HÌNH THỐNG KÊ ĐẦY ĐỦ ── */
+              <ScrollView showsVerticalScrollIndicator={false} style={{ flex: 1 }}>
+                {/* 4 ô KPI tổng quan */}
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                  <View style={{ width: '48.5%', backgroundColor: '#0f172a', borderWidth: 1, borderColor: '#1e293b', borderRadius: 12, padding: 10 }}>
+                    <Text style={{ color: '#94a3b8', fontSize: 10, fontWeight: '700', textTransform: 'uppercase' }}>Tổng Pallet</Text>
+                    <Text style={{ color: '#f8fafc', fontSize: 22, fontWeight: '900', marginTop: 2 }}>
+                      {palletHistoryStats.totalPallets}
+                    </Text>
+                    <Text style={{ color: '#94a3b8', fontSize: 10, marginTop: 2 }}>
+                      <Text style={{ color: '#34d399', fontWeight: '700' }}>{palletHistoryStats.approvedPallets} đã duyệt</Text>
+                      {' · '}
+                      <Text style={{ color: '#f59e0b', fontWeight: '700' }}>{palletHistoryStats.pendingPallets} chờ duyệt</Text>
+                    </Text>
+                  </View>
+
+                  <View style={{ width: '48.5%', backgroundColor: '#0f172a', borderWidth: 1, borderColor: '#1e293b', borderRadius: 12, padding: 10 }}>
+                    <Text style={{ color: '#94a3b8', fontSize: 10, fontWeight: '700', textTransform: 'uppercase' }}>Tổng Thùng / Kg</Text>
+                    <Text style={{ color: '#38bdf8', fontSize: 20, fontWeight: '900', marginTop: 2 }}>
+                      {palletHistoryStats.totalBoxes.toLocaleString('vi-VN')} <Text style={{ fontSize: 12, color: '#94a3b8' }}>thùng</Text>
+                    </Text>
+                    <Text style={{ color: '#34d399', fontSize: 11, fontWeight: '800', marginTop: 2 }}>
+                      {palletHistoryStats.totalWeight.toLocaleString('vi-VN')} Kg
+                    </Text>
+                  </View>
+
+                  <View style={{ width: '48.5%', backgroundColor: '#0f172a', borderWidth: 1, borderColor: '#1e293b', borderRadius: 12, padding: 10 }}>
+                    <Text style={{ color: '#94a3b8', fontSize: 10, fontWeight: '700', textTransform: 'uppercase' }}>Số loại sản phẩm</Text>
+                    <Text style={{ color: '#fbbf24', fontSize: 22, fontWeight: '900', marginTop: 2 }}>
+                      {palletHistoryStats.byProduct.length}
+                    </Text>
+                    <Text style={{ color: '#64748b', fontSize: 10, marginTop: 2 }}>Mặt hàng khác nhau</Text>
+                  </View>
+
+                  <View style={{ width: '48.5%', backgroundColor: '#0f172a', borderWidth: 1, borderColor: '#1e293b', borderRadius: 12, padding: 10 }}>
+                    <Text style={{ color: '#94a3b8', fontSize: 10, fontWeight: '700', textTransform: 'uppercase' }}>Nhân viên tạo</Text>
+                    <Text style={{ color: '#a78bfa', fontSize: 22, fontWeight: '900', marginTop: 2 }}>
+                      {palletHistoryStats.byCreator.length}
+                    </Text>
+                    <Text style={{ color: '#64748b', fontSize: 10, marginTop: 2 }}>Người đã gửi Pallet</Text>
+                  </View>
+                </View>
+
+                {/* Thống kê theo Nhân viên */}
+                <View style={{ backgroundColor: '#0f172a', borderWidth: 1, borderColor: '#1e293b', borderRadius: 12, padding: 12, marginBottom: 12 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                    <Ionicons name="people" size={15} color="#a78bfa" />
+                    <Text style={{ color: '#f8fafc', fontSize: 13, fontWeight: '800' }}>
+                      Ai tạo bao nhiêu ({palletHistoryStats.byCreator.length} NV)
+                    </Text>
+                  </View>
+                  {palletHistoryStats.byCreator.map((c) => {
+                    const pct = Math.round((c.pallets / Math.max(1, palletHistoryStats.totalPallets)) * 100);
+                    const isMine =
+                      (currentUserId && c.userId === currentUserId) ||
+                      (currentUserName && c.name === currentUserName);
+                    return (
+                      <TouchableOpacity
+                        key={c.name}
+                        activeOpacity={0.75}
+                        onPress={() => {
+                          setHistoryCreatorFilter(c.name);
+                          setShowHistoryStats(false);
+                        }}
+                        style={{
+                          paddingVertical: 8,
+                          borderTopWidth: 1,
+                          borderTopColor: '#1e293b',
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                            <Ionicons name="person-circle-outline" size={15} color={isMine ? '#34d399' : '#38bdf8'} />
+                            <Text style={{ color: '#f8fafc', fontSize: 12, fontWeight: '800' }} numberOfLines={1}>
+                              {c.name}
+                            </Text>
+                            {isMine && (
+                              <View style={{ backgroundColor: '#064e3b', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
+                                <Text style={{ color: '#34d399', fontSize: 9, fontWeight: '800' }}>Tôi</Text>
+                              </View>
+                            )}
+                          </View>
+                          <Text style={{ color: '#38bdf8', fontSize: 12, fontWeight: '900' }}>
+                            {c.pallets} Pallet ({pct}%)
+                          </Text>
+                        </View>
+                        <View style={{ height: 5, backgroundColor: '#1e293b', borderRadius: 99, overflow: 'hidden', marginBottom: 4 }}>
+                          <View style={{ width: `${pct}%`, height: '100%', backgroundColor: isMine ? '#10b981' : '#6366f1', borderRadius: 99 }} />
+                        </View>
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                          <Text style={{ color: '#94a3b8', fontSize: 10 }}>
+                            {c.boxes.toLocaleString('vi-VN')} thùng · {c.weight.toLocaleString('vi-VN')} Kg
+                          </Text>
+                          <Text style={{ color: '#94a3b8', fontSize: 10 }}>
+                            <Text style={{ color: '#34d399' }}>{c.approved} duyệt</Text>
+                            {' / '}
+                            <Text style={{ color: '#f59e0b' }}>{c.pending} chờ</Text>
+                          </Text>
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                {/* Thống kê theo Sản phẩm */}
+                <View style={{ backgroundColor: '#0f172a', borderWidth: 1, borderColor: '#1e293b', borderRadius: 12, padding: 12, marginBottom: 12 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                    <Ionicons name="cube" size={15} color="#fbbf24" />
+                    <Text style={{ color: '#f8fafc', fontSize: 13, fontWeight: '800' }}>
+                      Theo sản phẩm ({palletHistoryStats.byProduct.length} loại)
+                    </Text>
+                  </View>
+                  {palletHistoryStats.byProduct.map((p) => {
+                    const pct = Math.round((p.pallets / Math.max(1, palletHistoryStats.totalPallets)) * 100);
+                    return (
+                      <View
+                        key={p.name}
+                        style={{
+                          paddingVertical: 8,
+                          borderTopWidth: 1,
+                          borderTopColor: '#1e293b',
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, marginBottom: 4 }}>
+                          <Text style={{ color: '#e2e8f0', fontSize: 12, fontWeight: '700', flex: 1 }}>
+                            {p.name}
+                          </Text>
+                          <Text style={{ color: '#fbbf24', fontSize: 12, fontWeight: '900' }}>
+                            {p.pallets} PL ({pct}%)
+                          </Text>
+                        </View>
+                        <View style={{ height: 5, backgroundColor: '#1e293b', borderRadius: 99, overflow: 'hidden', marginBottom: 4 }}>
+                          <View style={{ width: `${pct}%`, height: '100%', backgroundColor: '#f59e0b', borderRadius: 99 }} />
+                        </View>
+                        <Text style={{ color: '#94a3b8', fontSize: 10 }}>
+                          {p.boxes.toLocaleString('vi-VN')} thùng · {p.weight.toLocaleString('vi-VN')} Kg
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+
+                {/* Thống kê theo Thiết bị gửi */}
+                {palletHistoryStats.byDevice.length > 0 && (
+                  <View style={{ backgroundColor: '#0f172a', borderWidth: 1, borderColor: '#1e293b', borderRadius: 12, padding: 12, marginBottom: 8 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                      <Ionicons name="phone-portrait-outline" size={14} color="#38bdf8" />
+                      <Text style={{ color: '#f8fafc', fontSize: 12, fontWeight: '800' }}>
+                        Theo nguồn / thiết bị
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                      {palletHistoryStats.byDevice.map((d) => (
+                        <View
+                          key={d.name}
+                          style={{
+                            backgroundColor: '#1e293b',
+                            borderRadius: 8,
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                          }}
+                        >
+                          <Text style={{ color: '#e2e8f0', fontSize: 11, fontWeight: '800' }}>{d.name}</Text>
+                          <Text style={{ color: '#94a3b8', fontSize: 10 }}>
+                            {d.pallets} PL · {d.boxes} thùng
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  </View>
+                )}
+              </ScrollView>
             ) : (
-              <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 380 }}>
-                {queueHistory.map((item) => {
-                  const isApproved = item.status === 'approved';
-                  const isDecoded = item.status === 'decoded';
-                  const isError = item.status === 'error';
+              /* ── DANH SÁCH CHI TIẾT PALLET ── */
+              <ScrollView showsVerticalScrollIndicator={false} style={{ flex: 1 }}>
+                {filteredPalletHistory.map((item) => {
+                  const isApproved = !!item.lot_id;
+                  const isMine =
+                    (currentUserId && item.created_by === currentUserId) ||
+                    (currentUserName && item.created_by_name === currentUserName);
 
                   return (
-                    <View key={item.id} style={styles.queueItemCard}>
-                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                    <View key={`${item.pallet_stt}-${item.created_at}`} style={styles.queueItemCard}>
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                         <View style={{ flex: 1 }}>
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             <Text style={styles.queueItemStt}>STT: {item.pallet_stt}</Text>
-                            {item.pallet_tag && (
+                            <Text style={{ color: '#94a3b8', fontSize: 11, fontWeight: '600' }}>
+                              {item.box_count} thùng • {item.total_weight} Kg
+                            </Text>
+                          </View>
+
+                          {item.pallet_tag ? (
+                            <View style={{ flexDirection: 'row', marginTop: 4 }}>
                               <View style={styles.queueTagBadge}>
                                 <Text style={styles.queueTagText}>{item.pallet_tag}</Text>
                               </View>
+                            </View>
+                          ) : null}
+
+                          {item.product_name ? (
+                            <Text style={[styles.queueItemProd, { marginTop: 4 }]} numberOfLines={2}>
+                              {item.product_name}
+                            </Text>
+                          ) : null}
+
+                          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                              <Ionicons name="person-circle-outline" size={13} color={isMine ? '#34d399' : '#38bdf8'} />
+                              <Text style={{ color: isMine ? '#6ee7b7' : '#bae6fd', fontSize: 11, fontWeight: '700' }}>
+                                {item.created_by_name}
+                              </Text>
+                            </View>
+                            {isMine && (
+                              <View style={{ backgroundColor: '#064e3b', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
+                                <Text style={{ color: '#34d399', fontSize: 9, fontWeight: '800' }}>Tôi</Text>
+                              </View>
                             )}
-                            <Text style={{ color: '#94a3b8', fontSize: 11 }}>
-                              {item.box_count} thùng • {item.box_weight} Kg
+                            {item.device_platform ? (
+                              <View style={{ backgroundColor: '#1e293b', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 }}>
+                                <Text style={{ color: '#94a3b8', fontSize: 9, fontWeight: '600' }}>{item.device_platform}</Text>
+                              </View>
+                            ) : null}
+                            <Text style={{ color: '#64748b', fontSize: 10 }}>
+                              • {new Date(item.created_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}{' '}
+                              {new Date(item.created_at).toLocaleDateString('vi-VN')}
                             </Text>
                           </View>
-                          {item.decoded_json?.productTitle && (
-                            <Text style={styles.queueItemProd} numberOfLines={1}>
-                              {item.decoded_json.productTitle}
-                            </Text>
-                          )}
-                          <Text style={{ color: '#64748b', fontSize: 10, marginTop: 3 }}>
-                            {new Date(item.created_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}{' '}
-                            {new Date(item.created_at).toLocaleDateString('vi-VN')}
-                          </Text>
                         </View>
 
-                        <View>
+                        <View style={{ alignItems: 'flex-end', gap: 3 }}>
                           {isApproved ? (
                             <View style={[styles.queueStatusBadge, { backgroundColor: '#064e3b' }]}>
                               <Ionicons name="checkmark-circle" size={12} color="#34d399" />
                               <Text style={[styles.queueStatusText, { color: '#34d399' }]}>Đã duyệt</Text>
-                            </View>
-                          ) : isDecoded ? (
-                            <View style={[styles.queueStatusBadge, { backgroundColor: '#312e81' }]}>
-                              <Ionicons name="checkmark-done" size={12} color="#a5b4fc" />
-                              <Text style={[styles.queueStatusText, { color: '#a5b4fc' }]}>Đã đọc số</Text>
-                            </View>
-                          ) : isError ? (
-                            <View style={[styles.queueStatusBadge, { backgroundColor: '#4c0519' }]}>
-                              <Ionicons name="alert-circle" size={12} color="#f43f5e" />
-                              <Text style={[styles.queueStatusText, { color: '#f43f5e' }]}>Lỗi đọc</Text>
                             </View>
                           ) : (
                             <View style={[styles.queueStatusBadge, { backgroundColor: '#451a03' }]}>
@@ -5929,6 +6560,11 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                               <Text style={[styles.queueStatusText, { color: '#f59e0b' }]}>Chờ duyệt</Text>
                             </View>
                           )}
+                          {item.lot_code ? (
+                            <Text style={{ color: '#64748b', fontSize: 9, fontWeight: '700' }}>
+                              {item.lot_code}
+                            </Text>
+                          ) : null}
                         </View>
                       </View>
                     </View>
@@ -5937,7 +6573,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
               </ScrollView>
             )}
 
-            <View style={[styles.modalActions, { justifyContent: 'flex-end', marginTop: 12 }]}>
+            <View style={[styles.modalActions, { justifyContent: 'flex-end', marginTop: 10 }]}>
               <TouchableOpacity
                 style={styles.modalCancelBtn}
                 onPress={() => setIsQueueHistoryModal(false)}

@@ -513,3 +513,137 @@ export function suggestLine1Fixes(
 
   return results.sort((a, b) => b.score - a.score).slice(0, 3);
 }
+
+export interface StampAliasEntry {
+  code: string;
+  rule_name: string;
+  product_sku: string;
+  aliases: string;
+  internal_code: string;
+  internal_name: string;
+  product_name: string;
+}
+
+export interface StampAliasMatchResult {
+  line1: string;
+  productTitle: string;
+  aliases: string;
+  sku: string;
+  score: number;
+}
+
+export function normalizeVietnameseForSearch(str: string): string {
+  return (str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Tìm kiếm bắc cầu từ tên viết tắt / tên SP / SKU / tên nội bộ -> ra dãy mã Dòng 1 (special_12)
+ */
+export function searchStampCodesByAlias(
+  rawQuery: string,
+  aliasEntries: StampAliasEntry[],
+  dictMap?: Record<string, Record<string, string>>,
+  historyLine1s?: Array<{ line1: string; productTitle?: string }>
+): StampAliasMatchResult[] {
+  const normQuery = normalizeVietnameseForSearch(rawQuery);
+  if (!normQuery) return [];
+  const tokens = normQuery.split(' ').filter(Boolean);
+  if (tokens.length === 0) return [];
+
+  // Map 12 số -> đuôi đã từng quét trong lịch sử (mặc định -0)
+  const historyTailMap = new Map<string, string>();
+  if (Array.isArray(historyLine1s)) {
+    for (const h of historyLine1s) {
+      const clean = (h.line1 || '').replace(/[^0-9-]/g, '');
+      const d12 = clean.replace(/[^0-9]/g, '').slice(0, 12);
+      if (d12.length === 12 && !historyTailMap.has(d12)) {
+        const tailMatch = clean.match(/-(\d+)$/);
+        historyTailMap.set(d12, tailMatch ? `-${tailMatch[1]}` : '-0');
+      }
+    }
+  }
+
+  // Hợp nhất danh sách từ RPC aliasEntries + fallback từ dictMap['special_12']
+  const mergedMap = new Map<string, StampAliasEntry>();
+  for (const e of aliasEntries || []) {
+    const d12 = (e.code || '').replace(/[^0-9]/g, '').slice(0, 12);
+    if (d12.length === 12) {
+      mergedMap.set(d12, { ...e, code: d12 });
+    }
+  }
+  if (dictMap?.special_12) {
+    for (const [spCode, spName] of Object.entries(dictMap.special_12)) {
+      const d12 = spCode.replace(/[^0-9]/g, '').slice(0, 12);
+      if (d12.length === 12 && !mergedMap.has(d12)) {
+        mergedMap.set(d12, {
+          code: d12,
+          rule_name: spName || '',
+          product_sku: '',
+          aliases: '',
+          internal_code: '',
+          internal_name: '',
+          product_name: spName || '',
+        });
+      }
+    }
+  }
+
+  const results: StampAliasMatchResult[] = [];
+  for (const entry of mergedMap.values()) {
+    const normAliases = normalizeVietnameseForSearch(entry.aliases);
+    const normInternal = normalizeVietnameseForSearch(`${entry.internal_code} ${entry.internal_name}`);
+    const normSku = normalizeVietnameseForSearch(entry.product_sku);
+    const normName = normalizeVietnameseForSearch(`${entry.rule_name} ${entry.product_name}`);
+    const combined = `${normAliases} ${normInternal} ${normSku} ${normName} ${entry.code}`;
+
+    // Đa từ khóa: mọi token đều phải khớp
+    if (!tokens.every(t => combined.includes(t))) continue;
+
+    let score = 10;
+    const aliasParts = entry.aliases
+      .split(/[,;|/]/)
+      .map(s => normalizeVietnameseForSearch(s))
+      .filter(Boolean);
+
+    if (aliasParts.some(a => a === normQuery)) {
+      score += 600;
+    } else if (aliasParts.some(a => a.startsWith(normQuery))) {
+      score += 450;
+    } else if (normAliases && tokens.every(t => normAliases.includes(t))) {
+      score += 320;
+    } else if (aliasParts.some(a => a.includes(normQuery))) {
+      score += 240;
+    }
+
+    if (normInternal && tokens.every(t => normInternal.includes(t))) {
+      score += 160;
+    }
+    if (normSku && tokens.every(t => normSku.includes(t))) {
+      score += 140;
+    }
+    if (normName && tokens.every(t => normName.includes(t))) {
+      score += 90;
+    }
+    if (historyTailMap.has(entry.code)) {
+      score += 25;
+    }
+
+    const tail = historyTailMap.get(entry.code) || '-0';
+    results.push({
+      line1: `${entry.code}${tail}`,
+      productTitle: entry.rule_name || entry.product_name || '',
+      aliases: entry.aliases || '',
+      sku: entry.product_sku || '',
+      score,
+    });
+  }
+
+  return results.sort((a, b) => b.score - a.score || a.line1.localeCompare(b.line1)).slice(0, 15);
+}

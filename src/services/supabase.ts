@@ -99,15 +99,17 @@ export async function syncPalletToSupabase(pallet: Pallet, boxes: BoxLabel[]): P
     const sttCode = pallet.code.trim().toUpperCase();
     const encodedSeq = encodeSTT(sttCode);
 
-    // Lấy thông tin tài khoản đang đăng nhập (để gán đúng company_id và created_by)
+    // Lấy thông tin tài khoản đang đăng nhập (để gán đúng company_id, created_by và tên nhân viên)
     let companyId: string | null = null;
     let userId: string | null = null;
+    let userName: string | null = null;
     try {
       const rawUser = await AsyncStorage.getItem('auth_user_profile');
       if (rawUser) {
         const u = JSON.parse(rawUser);
         companyId = u.company_id || null;
         userId = u.id || null;
+        userName = u.full_name || u.email || null;
       }
     } catch {}
 
@@ -359,6 +361,8 @@ export async function syncPalletToSupabase(pallet: Pallet, boxes: BoxLabel[]): P
           drive_view_url: b.drive_view_url && !b.drive_view_url.startsWith('file://') ? b.drive_view_url : validStampImg,
           stamp_image_url: validStampImg,
           ...(proofImages ? { proof_images: proofImages } : {}),
+          created_by_name: userName || null,
+          device_platform: 'Android',
         }
       };
       if (companyId) row.company_id = companyId;
@@ -1970,6 +1974,95 @@ export async function lookupLotBySttOrCode(query: string): Promise<LookedUpLot |
     console.warn('lookupLotBySttOrCode error:', err);
     return null;
   }
+}
+
+export interface PalletScanHistoryItem {
+  pallet_stt: string;
+  box_count: number;
+  total_weight: number;
+  product_name: string;
+  pallet_tag: string | null;
+  lot_id: string | null;
+  lot_code: string | null;
+  created_by: string | null;
+  created_by_name: string;
+  device_platform: string | null;
+  created_at: string;
+}
+
+/**
+ * Lấy lịch sử các Pallet đã gửi lên Server (gom theo STT, kèm người tạo & trạng thái duyệt LOT)
+ * @param systemCode Mã phân hệ kho (mặc định KHO_DONG_LANH)
+ * @param days Số ngày gần nhất theo múi giờ VN (1 = Hôm nay, 3 = 3 ngày, 7 = 7 ngày, 0 = Tất cả)
+ * @param limit Giới hạn số lượng Pallet trả về
+ */
+export async function fetchPalletScanHistory(
+  systemCode: string = 'KHO_DONG_LANH',
+  days: number = 1,
+  limit: number = 100
+): Promise<PalletScanHistoryItem[]> {
+  const client = await getSupabaseClient();
+  const { data, error } = await withTimeout(
+    client.rpc('get_pallet_scan_history', {
+      p_system_code: systemCode,
+      p_days: days,
+      p_limit: limit,
+    }),
+    10000,
+    'Quá hạn tải lịch sử Pallet'
+  );
+  if (error) {
+    throw new Error(error.message || 'Không thể tải lịch sử Pallet');
+  }
+  return (Array.isArray(data) ? data : []).map((row: any) => ({
+    pallet_stt: String(row.pallet_stt || ''),
+    box_count: Number(row.box_count) || 0,
+    total_weight: Number(row.total_weight) || 0,
+    product_name: String(row.product_name || ''),
+    pallet_tag: row.pallet_tag ? String(row.pallet_tag) : null,
+    lot_id: row.lot_id ? String(row.lot_id) : null,
+    lot_code: row.lot_code ? String(row.lot_code) : null,
+    created_by: row.created_by ? String(row.created_by) : null,
+    created_by_name: String(row.created_by_name || 'Không rõ'),
+    device_platform: row.device_platform ? String(row.device_platform) : null,
+    created_at: String(row.created_at || new Date().toISOString()),
+  }));
+}
+
+export interface StampProductAliasEntry {
+  code: string;
+  rule_name: string;
+  product_sku: string;
+  aliases: string;
+  internal_code: string;
+  internal_name: string;
+  product_name: string;
+}
+
+/**
+ * Lấy danh mục quy tắc mã Dòng 1 (special_12) đã bắc cầu sang bảng products để có tên viết tắt (aliases)
+ */
+export async function fetchStampProductAliases(
+  systemCode: string = 'KHO_DONG_LANH'
+): Promise<StampProductAliasEntry[]> {
+  const client = await getSupabaseClient();
+  const { data, error } = await withTimeout(
+    client.rpc('get_stamp_product_aliases', { p_system_code: systemCode }),
+    8000,
+    'Quá hạn tải danh mục tên viết tắt sản phẩm'
+  );
+  if (error) {
+    throw new Error(error.message || 'Không thể tải danh mục tên viết tắt sản phẩm');
+  }
+  return (Array.isArray(data) ? data : []).map((row: any) => ({
+    code: String(row.code || '').trim(),
+    rule_name: String(row.rule_name || '').trim(),
+    product_sku: String(row.product_sku || '').trim(),
+    aliases: String(row.aliases || '').trim(),
+    internal_code: String(row.internal_code || '').trim(),
+    internal_name: String(row.internal_name || '').trim(),
+    product_name: String(row.product_name || '').trim(),
+  }));
 }
 
 export type { ZoneItem, PositionItem } from '../screens/WarehouseMapScreen';
