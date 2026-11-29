@@ -143,9 +143,12 @@ export async function syncStampHistoryCorpusFromSupabase(): Promise<{
       }
     } catch {}
 
-    // Ưu tiên gọi RPC get_distinct_stamp_corpus: PostgreSQL tự GROUP BY & sắp xếp mới nhất (~1 KB, < 50ms dù có 300.000 thùng)
+    // Ưu tiên gọi RPC get_distinct_stamp_corpus: chỉ lấy đúng 10 LOT quét gần nhất (< 5ms, vài trăm byte)
     const rpcRes = await client.rpc('get_distinct_stamp_corpus', { p_system_code: 'KHO_DONG_LANH' });
     if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+      // Làm mới bằng đúng 10 LOT gần nhất từ Server (tránh tồn đọng mã cũ quá lâu)
+      l1Map.clear();
+      l2Set.clear();
       const dataObj: any = rpcRes.data;
       if (Array.isArray(dataObj.line1List)) {
         dataObj.line1List.forEach((x: any) => {
