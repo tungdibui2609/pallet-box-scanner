@@ -31,7 +31,13 @@ import {
   setAutoCompletePalletOnFull,
   getAutoTranscribeVoiceOnStop,
   setAutoTranscribeVoiceOnStop,
+  getStampPureVoiceMode,
+  setStampPureVoiceMode,
 } from '../services/appSettings';
+import {
+  getStampHistoryCorpusInfo,
+  syncStampHistoryCorpusFromSupabase,
+} from '../services/stampQueueService';
 
 export default function SettingsScreen({ onBack }: { onBack: () => void }) {
   const insets = useSafeAreaInsets();
@@ -50,6 +56,7 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
   const [savingTargetQty, setSavingTargetQty] = useState(false);
   const [autoCompleteOnFull, setAutoCompleteOnFullState] = useState(true);
   const [autoTranscribeVoice, setAutoTranscribeVoiceState] = useState(false);
+  const [stampPureVoiceMode, setStampPureVoiceModeState] = useState(false);
 
   // Master All-in-One Sync
   const [syncingAllMaster, setSyncingAllMaster] = useState(false);
@@ -58,6 +65,11 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
   const [stampRulesCount, setStampRulesCount] = useState(0);
   const [lastStampSync, setLastStampSync] = useState<string | null>(null);
   const [syncingStamp, setSyncingStamp] = useState(false);
+
+  // Stamp History Corpus Sync (Dữ liệu con dấu đã quét để gợi ý thông minh)
+  const [stampCorpusCount, setStampCorpusCount] = useState(0);
+  const [lastStampCorpusSync, setLastStampCorpusSync] = useState<string | null>(null);
+  const [syncingStampCorpus, setSyncingStampCorpus] = useState(false);
 
   // Offline LOT Data Sync
   const [offlinePalletsCount, setOfflinePalletsCount] = useState(0);
@@ -115,11 +127,17 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
       setAutoCompleteOnFullState(autoChot);
       const autoVoice = await getAutoTranscribeVoiceOnStop();
       setAutoTranscribeVoiceState(autoVoice);
+      const pureVoice = await getStampPureVoiceMode();
+      setStampPureVoiceModeState(pureVoice);
 
       const count = await getStampDictionariesCount();
       setStampRulesCount(count);
       const lastSync = await AsyncStorage.getItem('last_stamp_sync_time');
       if (lastSync) setLastStampSync(lastSync);
+
+      const corpusInfo = await getStampHistoryCorpusInfo();
+      setStampCorpusCount(corpusInfo.totalUnique);
+      if (corpusInfo.lastSyncedAt) setLastStampCorpusSync(corpusInfo.lastSyncedAt);
 
       const offlineInfo = await getLastOfflineSyncInfo();
       setOfflinePalletsCount(offlineInfo.count);
@@ -170,6 +188,11 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
     await setAutoTranscribeVoiceOnStop(val);
   }
 
+  async function handleToggleStampPureVoiceMode(val: boolean) {
+    setStampPureVoiceModeState(val);
+    await setStampPureVoiceMode(val);
+  }
+
   async function handleSave() {
     await AsyncStorage.setItem('config_supabase_url', url.trim());
     await AsyncStorage.setItem('config_supabase_key', anonKey.trim());
@@ -209,6 +232,24 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
     }
   }
 
+  async function handleSyncStampCorpus() {
+    setSyncingStampCorpus(true);
+    try {
+      const res = await syncStampHistoryCorpusFromSupabase();
+      if (res.success) {
+        setStampCorpusCount(res.totalUnique);
+        if (res.lastSyncedAt) setLastStampCorpusSync(res.lastSyncedAt);
+        Alert.alert('Thành công', res.message);
+      } else {
+        Alert.alert('Không thể tải', res.message);
+      }
+    } catch (err: any) {
+      Alert.alert('Lỗi', err.message);
+    } finally {
+      setSyncingStampCorpus(false);
+    }
+  }
+
   async function handleSyncAllMaster() {
     setSyncingAllMaster(true);
     try {
@@ -220,6 +261,9 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
         const now = new Date().toISOString();
         setLastWarehouseMapSync(now);
         setLastOfflineSync(now);
+        const corpusInfo = await getStampHistoryCorpusInfo();
+        setStampCorpusCount(corpusInfo.totalUnique);
+        if (corpusInfo.lastSyncedAt) setLastStampCorpusSync(corpusInfo.lastSyncedAt);
         Alert.alert('Đồng Bộ Hoàn Tất', res.message);
       } else {
         Alert.alert('Không thể tải toàn bộ', res.message);
@@ -662,6 +706,29 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
 
             <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 12 }} />
 
+            {/* Chế độ Đóng Dấu Thuần Đọc Mã Số */}
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <View style={{ flex: 1 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="mic-circle" size={18} color="#f59e0b" />
+                  <Text style={{ color: colors.text, fontSize: 13.5, fontWeight: '800' }}>
+                    Đóng dấu thuần đọc mã số
+                  </Text>
+                </View>
+                <Text style={{ color: colors.textMuted, fontSize: 11.5, marginTop: 2, lineHeight: 16 }}>
+                  Tắt hẳn Camera ở mục Đóng Dấu, chuyển sang giao diện đọc giọng nói 2 dòng số, gợi ý sửa lỗi & chốt nhảy STT+1 siêu tốc
+                </Text>
+              </View>
+              <Switch
+                value={stampPureVoiceMode}
+                onValueChange={handleToggleStampPureVoiceMode}
+                trackColor={{ false: isDark ? '#334155' : '#cbd5e1', true: '#f59e0b' }}
+                thumbColor="#ffffff"
+              />
+            </View>
+
+            <View style={{ height: 1, backgroundColor: colors.border, marginVertical: 12 }} />
+
             {/* Tự động gửi AI dịch ngay khi ghi âm xong */}
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
               <View style={{ flex: 1 }}>
@@ -854,6 +921,49 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
               >
                 {syncingStamp ? (
                   <ActivityIndicator size="small" color="#7c3aed" />
+                ) : (
+                  <Ionicons name="refresh" size={16} color={colors.text} />
+                )}
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ height: 1, backgroundColor: colors.border, marginLeft: 42 }} />
+
+            {/* Dòng: Dữ liệu con dấu đã quét (Gợi ý thông minh) */}
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                paddingHorizontal: 14,
+                paddingVertical: 11,
+                gap: 10,
+              }}
+            >
+              <Ionicons name="finger-print-outline" size={18} color="#d97706" />
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: colors.text, fontSize: 13, fontWeight: '700' }}>
+                  Dữ liệu con dấu · {stampCorpusCount.toLocaleString('vi-VN')} mẫu
+                </Text>
+                <Text style={{ color: colors.textMuted, fontSize: 11, marginTop: 1 }}>
+                  Cập nhật: {formatShortSync(lastStampCorpusSync)}
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={handleSyncStampCorpus}
+                disabled={syncingStampCorpus}
+                style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: 10,
+                  backgroundColor: colors.surfaceAlt,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {syncingStampCorpus ? (
+                  <ActivityIndicator size="small" color="#d97706" />
                 ) : (
                   <Ionicons name="refresh" size={16} color={colors.text} />
                 )}

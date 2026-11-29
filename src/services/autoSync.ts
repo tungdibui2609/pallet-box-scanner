@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { syncCloudPalletsOffline, syncStampDictionariesFromSupabase, syncWarehouseMapOffline, testConnection } from './supabase';
 import { getSubmittedAdjustmentProposals, syncOfflineAdjustmentProposals } from './warehouseAdjustmentService';
 import { getJobTemplates, getOrderTypes } from './operationsService';
+import { syncStampHistoryCorpusFromSupabase } from './stampQueueService';
 
 const AUTO_SYNC_STORAGE_KEY = 'config_auto_sync_offline_v2';
 const LAST_AUTO_SYNC_KEY = 'last_auto_sync_timestamp';
@@ -118,12 +119,13 @@ export async function syncAllWarehouseDataMaster(): Promise<{
       return list.length;
     };
 
-    const [whMapRes, palletRes, , proposalCount, templatesList] = await Promise.all([
+    const [whMapRes, palletRes, , proposalCount, templatesList, stampCorpusRes] = await Promise.all([
       syncWarehouseMapOffline().catch(e => ({ success: false, totalPositions: 0, totalWarehouses: 0, message: e.message })),
       syncCloudPalletsOffline().catch(e => ({ success: false, count: 0, message: e.message })),
       syncStampDictionariesFromSupabase().catch(e => ({ success: false, count: 0, message: e.message })),
       syncProposalsTask().catch(() => 0),
       getJobTemplates().catch(() => []),
+      syncStampHistoryCorpusFromSupabase().catch(() => ({ success: false, totalUnique: 0 })),
       getOrderTypes().catch(() => []),
     ]);
 
@@ -131,6 +133,7 @@ export async function syncAllWarehouseDataMaster(): Promise<{
     const whCount = (whMapRes as any).success ? (whMapRes as any).totalWarehouses : 0;
     const lotCount = palletRes.success ? palletRes.count : 0;
     const tplCount = Array.isArray(templatesList) ? templatesList.length : 0;
+    const corpusCount = (stampCorpusRes as any)?.totalUnique || 0;
 
     const ok = (whMapRes as any).success || palletRes.success;
 
@@ -141,7 +144,7 @@ export async function syncAllWarehouseDataMaster(): Promise<{
       totalLots: lotCount,
       totalProposals: proposalCount,
       message: ok
-        ? `Đã tải thành công ${posCount} vị trí (${whCount} kho), ${lotCount} LOT, ${proposalCount} phiếu nháp và ${tplCount} công việc mẫu. Dữ liệu đã sẵn sàng cho tất cả các tính năng!`
+        ? `Đã tải thành công ${posCount} vị trí (${whCount} kho), ${lotCount} LOT, ${corpusCount} mẫu con dấu, ${proposalCount} phiếu nháp và ${tplCount} công việc mẫu. Dữ liệu đã sẵn sàng cho tất cả các tính năng!`
         : `Lỗi: ${(whMapRes as any).message || palletRes.message || 'Không thể kết nối máy chủ'}`
     };
   } catch (err: any) {

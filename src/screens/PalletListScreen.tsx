@@ -27,7 +27,7 @@ import {
   getPendingStampQueueList, removePendingStampQueueItem,
   syncSingleStampBackgroundItem, getDirectDriveImage,
   getFullStampImage, processBackgroundStampQueue,
-  enqueueStampPhotoForBackgroundSync
+  enqueueStampPhotoForBackgroundSync, subscribeStampQueueSync
 } from '../services/stampQueueService';
 import { calculateSearchScore, matchSearch, normalizeSearchString } from '../utils/searchUtils';
 
@@ -256,6 +256,19 @@ export default function PalletListScreen({
       if (!isSilent) setLoadingStampQueue(false);
     }
   }
+
+  useEffect(() => {
+    const unsub = subscribeStampQueueSync(() => {
+      void Promise.all([
+        fetchRecentStampQueue().catch(() => null),
+        getPendingStampQueueList(),
+      ]).then(([newList, newOffline]) => {
+        if (newList !== null) setStampQueueItems(newList);
+        setOfflineStampItems(newOffline);
+      }).catch(() => {});
+    });
+    return unsub;
+  }, []);
 
   async function handleSyncSingleOfflineStamp(item: StampQueueBackgroundItem) {
     setSyncingOfflineStampId(item.id);

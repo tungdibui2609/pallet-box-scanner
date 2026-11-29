@@ -38,3 +38,24 @@ export function decodeSTT(val: number | string | null | undefined): string {
   }
   return String(num);
 }
+
+/**
+ * Tự động tính toán STT tăng dần tiếp theo từ một chuỗi STT bất kỳ.
+ * Ví dụ: "G23" -> "G24", "C544" -> "C545", "100" -> "101", "A09" -> "A10".
+ */
+export function getNextSTT(sttStr: string | null | undefined): string {
+  if (!sttStr) return '';
+  const str = String(sttStr).trim().toUpperCase();
+  if (!str) return '';
+
+  const match = str.match(/^(.*?)(\d+)$/);
+  if (match) {
+    const prefix = match[1];
+    const numStr = match[2];
+    const nextNum = parseInt(numStr, 10) + 1;
+    const paddedNextNum = String(nextNum).padStart(numStr.length, '0');
+    return `${prefix}${paddedNextNum}`;
+  }
+
+  return str;
+}

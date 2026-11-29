@@ -3,7 +3,90 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 export const STORAGE_KEY_DEFAULT_TARGET_BOX_QTY = 'config_default_target_box_qty';
 export const STORAGE_KEY_AUTO_COMPLETE_PALLET_ON_FULL = 'config_auto_complete_pallet_on_full';
 export const STORAGE_KEY_AUTO_TRANSCRIBE_VOICE = 'config_auto_transcribe_voice_on_stop';
+export const STORAGE_KEY_STAMP_PALLET_STICKY = 'config_stamp_pallet_sticky_v1';
+export const STORAGE_KEY_STAMP_PURE_VOICE_MODE = 'config_stamp_pure_voice_mode';
 export const FALLBACK_TARGET_BOX_QTY = 30;
+
+const pureVoiceModeListeners = new Set<(enabled: boolean) => void>();
+
+export function subscribeStampPureVoiceMode(listener: (enabled: boolean) => void): () => void {
+  pureVoiceModeListeners.add(listener);
+  return () => {
+    pureVoiceModeListeners.delete(listener);
+  };
+}
+
+export async function getStampPureVoiceMode(): Promise<boolean> {
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_KEY_STAMP_PURE_VOICE_MODE);
+    return raw === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export async function setStampPureVoiceMode(enabled: boolean): Promise<boolean> {
+  try {
+    await AsyncStorage.setItem(STORAGE_KEY_STAMP_PURE_VOICE_MODE, enabled ? 'true' : 'false');
+  } catch (err) {
+    console.warn('[AppSettings] Không thể lưu stamp_pure_voice_mode:', err);
+  }
+  pureVoiceModeListeners.forEach(fn => {
+    try {
+      fn(enabled);
+    } catch {}
+  });
+  return enabled;
+}
+
+export interface StampPalletStickyData {
+  enabled: boolean;
+  lastStt: string;
+  targetQty: number;
+  tag: string;
+  notes: string;
+}
+
+export async function getStampPalletStickyData(): Promise<StampPalletStickyData> {
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_KEY_STAMP_PALLET_STICKY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        enabled: !!parsed.enabled,
+        lastStt: typeof parsed.lastStt === 'string' ? parsed.lastStt : '',
+        targetQty: Number(parsed.targetQty) > 0 ? Number(parsed.targetQty) : FALLBACK_TARGET_BOX_QTY,
+        tag: typeof parsed.tag === 'string' ? parsed.tag : '',
+        notes: typeof parsed.notes === 'string' ? parsed.notes : '',
+      };
+    }
+  } catch (err) {
+    console.warn('[AppSettings] Không thể đọc stamp_pallet_sticky:', err);
+  }
+  return {
+    enabled: false,
+    lastStt: '',
+    targetQty: FALLBACK_TARGET_BOX_QTY,
+    tag: '',
+    notes: '',
+  };
+}
+
+export async function saveStampPalletStickyData(
+  patch: Partial<StampPalletStickyData>
+): Promise<StampPalletStickyData> {
+  const current = await getStampPalletStickyData();
+  const next: StampPalletStickyData = {
+    ...current,
+    ...patch,
+  };
+  try {
+    await AsyncStorage.setItem(STORAGE_KEY_STAMP_PALLET_STICKY, JSON.stringify(next));
+  } catch (err) {
+    console.warn('[AppSettings] Không thể lưu stamp_pallet_sticky:', err);
+  }
+  return next;
+}
 
 /**
  * Lấy mục tiêu số thùng mặc định cho 1 Pallet từ AsyncStorage (mặc định là 30 nếu chưa cấu hình).

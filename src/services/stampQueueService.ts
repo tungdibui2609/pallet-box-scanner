@@ -18,6 +18,7 @@ function deleteTempFileSafe(uri?: string | null): void {
 export interface SubmitStampQueueParams {
   photoUri: string;
   cropPhotoUri?: string | null;
+  extraPhotoUris?: Array<{ photoUri: string; cropPhotoUri?: string | null }>;
   palletStt: string;
   palletTag?: string | null;
   palletNotes?: string | null;
@@ -49,13 +50,211 @@ export interface StampQueueItemMobile {
 }
 
 const STAMP_OFFLINE_QUEUE_KEY = 'stamp_offline_queue_v1';
+export const STAMP_CORPUS_CACHE_KEY = 'cached_stamp_corpus_v1';
+export const LAST_STAMP_CORPUS_SYNC_KEY = 'last_stamp_corpus_sync_time';
+
+export interface StampHistoryCorpus {
+  line1List: Array<{ line1: string; productTitle?: string }>;
+  line2List: string[];
+}
+
+const stampCorpusListeners = new Set<(corpus: StampHistoryCorpus) => void>();
+
+export function subscribeStampCorpusUpdated(listener: (corpus: StampHistoryCorpus) => void): () => void {
+  stampCorpusListeners.add(listener);
+  return () => {
+    stampCorpusListeners.delete(listener);
+  };
+}
+
+export async function getStampHistoryCorpusInfo(): Promise<{
+  totalUnique: number;
+  line1Count: number;
+  line2Count: number;
+  lastSyncedAt: string | null;
+}> {
+  try {
+    const [raw, lastSyncedAt] = await Promise.all([
+      AsyncStorage.getItem(STAMP_CORPUS_CACHE_KEY),
+      AsyncStorage.getItem(LAST_STAMP_CORPUS_SYNC_KEY),
+    ]);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const l1 = Array.isArray(parsed?.line1List) ? parsed.line1List.length : 0;
+      const l2 = Array.isArray(parsed?.line2List) ? parsed.line2List.length : 0;
+      return {
+        totalUnique: l1 + l2,
+        line1Count: l1,
+        line2Count: l2,
+        lastSyncedAt: lastSyncedAt || null,
+      };
+    }
+    return { totalUnique: 0, line1Count: 0, line2Count: 0, lastSyncedAt: lastSyncedAt || null };
+  } catch {
+    return { totalUnique: 0, line1Count: 0, line2Count: 0, lastSyncedAt: null };
+  }
+}
+
+export async function syncStampHistoryCorpusFromSupabase(): Promise<{
+  success: boolean;
+  totalUnique: number;
+  line1Count: number;
+  line2Count: number;
+  lastSyncedAt?: string;
+  message: string;
+}> {
+  try {
+    const client = await getSupabaseClient();
+    const l1Map = new Map<string, { line1: string; productTitle?: string }>();
+    const l2Set = new Set<string>();
+
+    const normL1 = (raw: string) => {
+      const d = String(raw || '').replace(/[^0-9]/g, '');
+      if (d.length < 10) return '';
+      return d.length > 12 ? `${d.slice(0, 12)}-${d.slice(12)}` : `${d}-0`;
+    };
+    const pushL1 = (raw: string, title?: string) => {
+      const k = normL1(raw);
+      if (!k) return;
+      const ex = l1Map.get(k);
+      if (!ex) {
+        l1Map.set(k, { line1: k, productTitle: title || undefined });
+      } else if (!ex.productTitle && title) {
+        l1Map.set(k, { line1: k, productTitle: title });
+      }
+    };
+
+    // Giữ lại dữ liệu đã có trong máy trước đó để không bị mất mẫu cũ
+    try {
+      const existingRaw = await AsyncStorage.getItem(STAMP_CORPUS_CACHE_KEY);
+      if (existingRaw) {
+        const parsed = JSON.parse(existingRaw);
+        if (Array.isArray(parsed?.line1List)) {
+          parsed.line1List.forEach((x: any) => {
+            if (x?.line1) pushL1(x.line1, x.productTitle || undefined);
+          });
+        }
+        if (Array.isArray(parsed?.line2List)) {
+          parsed.line2List.forEach((x: any) => {
+            const d2 = String(x || '').replace(/[^0-9]/g, '');
+            if (d2.length === 16) l2Set.add(d2);
+          });
+        }
+      }
+    } catch {}
+
+    // Ưu tiên gọi RPC get_distinct_stamp_corpus: PostgreSQL tự GROUP BY & sắp xếp mới nhất (~1 KB, < 50ms dù có 300.000 thùng)
+    const rpcRes = await client.rpc('get_distinct_stamp_corpus', { p_system_code: 'KHO_DONG_LANH' });
+    if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+      const dataObj: any = rpcRes.data;
+      if (Array.isArray(dataObj.line1List)) {
+        dataObj.line1List.forEach((x: any) => {
+          if (x?.line1) pushL1(String(x.line1), x.productTitle || undefined);
+        });
+      }
+      if (Array.isArray(dataObj.line2List)) {
+        dataObj.line2List.forEach((x: any) => {
+          const d2 = String(x || '').replace(/[^0-9]/g, '');
+          if (d2.length === 16) l2Set.add(d2);
+        });
+      }
+    } else {
+      // Fallback dự phòng nếu DB chưa chạy migration RPC
+      const [boxRes, queueRes] = await Promise.all([
+        client
+          .from('box_labels')
+          .select('metadata')
+          .not('metadata->stamp_line2', 'is', null)
+          .order('created_at', { ascending: false })
+          .limit(1000),
+        client
+          .from('stamp_scan_queue')
+          .select('stamp_line1, stamp_line2, decoded_json')
+          .not('stamp_line2', 'is', null)
+          .order('created_at', { ascending: false })
+          .limit(600),
+      ]);
+      if (boxRes.error && queueRes.error) {
+        throw new Error(rpcRes.error?.message || boxRes.error.message || queueRes.error.message);
+      }
+      if (Array.isArray(boxRes.data)) {
+        boxRes.data.forEach((row: any) => {
+          const m = row?.metadata || {};
+          if (m.stamp_line1) pushL1(String(m.stamp_line1), m.product_name || undefined);
+          const l2 = String(m.stamp_line2 || '').replace(/[^0-9]/g, '');
+          if (l2.length === 16) l2Set.add(l2);
+        });
+      }
+      if (Array.isArray(queueRes.data)) {
+        queueRes.data.forEach((row: any) => {
+          if (row.stamp_line1) pushL1(String(row.stamp_line1), row.decoded_json?.productTitle || undefined);
+          const l2 = String(row.stamp_line2 || '').replace(/[^0-9]/g, '');
+          if (l2.length === 16) l2Set.add(l2);
+        });
+      }
+    }
+
+    const merged: StampHistoryCorpus = {
+      line1List: Array.from(l1Map.values()).slice(0, 500),
+      line2List: Array.from(l2Set).slice(0, 1000),
+    };
+    const nowIso = new Date().toISOString();
+
+    await Promise.all([
+      AsyncStorage.setItem(STAMP_CORPUS_CACHE_KEY, JSON.stringify(merged)),
+      AsyncStorage.setItem(LAST_STAMP_CORPUS_SYNC_KEY, nowIso),
+    ]);
+
+    stampCorpusListeners.forEach(fn => {
+      try {
+        fn(merged);
+      } catch {}
+    });
+
+    const totalUnique = merged.line1List.length + merged.line2List.length;
+    return {
+      success: true,
+      totalUnique,
+      line1Count: merged.line1List.length,
+      line2Count: merged.line2List.length,
+      lastSyncedAt: nowIso,
+      message: `Đã tải ${merged.line1List.length} mã sản phẩm (Dòng 1) và ${merged.line2List.length} dãy nguồn gốc (Dòng 2) về máy để gợi ý thông minh ngoại tuyến!`,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      totalUnique: 0,
+      line1Count: 0,
+      line2Count: 0,
+      message: err?.message || 'Không thể tải dữ liệu con dấu từ máy chủ',
+    };
+  }
+}
+
 let isStampSyncing = false;
+const stampSyncListeners = new Set<() => void>();
+
+export function subscribeStampQueueSync(listener: () => void): () => void {
+  stampSyncListeners.add(listener);
+  return () => {
+    stampSyncListeners.delete(listener);
+  };
+}
+
+function notifyStampSyncListeners(): void {
+  stampSyncListeners.forEach(fn => {
+    try {
+      fn();
+    } catch {}
+  });
+}
 
 export interface StampQueueBackgroundItem {
   id: string;
   type: 'ai_queue' | 'box_stamp_photo';
   photoUri: string;
   cropPhotoUri?: string | null;
+  extraPhotoUris?: Array<{ photoUri: string; cropPhotoUri?: string | null }>;
   palletStt: string;
   palletTag?: string | null;
   palletNotes?: string | null;
@@ -82,6 +281,7 @@ export async function enqueueStampPhotoForBackgroundSync(
       type: 'ai_queue',
       photoUri: params.photoUri,
       cropPhotoUri: params.cropPhotoUri || null,
+      extraPhotoUris: params.extraPhotoUris && params.extraPhotoUris.length > 0 ? params.extraPhotoUris : undefined,
       palletStt: params.palletStt,
       palletTag: params.palletTag,
       palletNotes: params.palletNotes,
@@ -120,7 +320,6 @@ export async function processBackgroundStampQueue(
     const queue: StampQueueBackgroundItem[] = JSON.parse(raw);
     if (!queue.length) return 0;
 
-    const remaining: StampQueueBackgroundItem[] = [];
     let syncedCount = 0;
 
     for (const item of queue) {
@@ -129,6 +328,7 @@ export async function processBackgroundStampQueue(
           const res = await submitStampPhotoToQueue({
             photoUri: item.photoUri,
             cropPhotoUri: item.cropPhotoUri,
+            extraPhotoUris: item.extraPhotoUris,
             palletStt: item.palletStt,
             palletTag: item.palletTag,
             palletNotes: item.palletNotes,
@@ -139,24 +339,39 @@ export async function processBackgroundStampQueue(
           });
           syncedCount++;
 
+          // XÓA NGAY khỏi AsyncStorage TRƯỚC khi gọi onProgress để UI không bị hiện trùng 2 bản ghi (1 offline + 1 server)
+          // Đồng thời đọc danh sách mới nhất để không ghi đè mất item người dùng vừa chụp thêm trong lúc đang sync
+          await removePendingStampQueueItem(item.id);
+
           // Tự động xóa file ảnh tạm trên bộ nhớ điện thoại để tránh nặng máy
           deleteTempFileSafe(item.photoUri);
           deleteTempFileSafe(item.cropPhotoUri);
+          item.extraPhotoUris?.forEach(ex => {
+            deleteTempFileSafe(ex.photoUri);
+            deleteTempFileSafe(ex.cropPhotoUri);
+          });
 
           if (onProgress) {
-            onProgress(queue.length - syncedCount, res.item);
+            onProgress(Math.max(0, queue.length - syncedCount), res.item);
           }
+          notifyStampSyncListeners();
         }
       } catch (itemErr: any) {
         console.warn(`[StampQueue] Đồng bộ ngầm ảnh Pallet ${item.palletStt} tạm hoãn:`, itemErr?.message);
-        remaining.push({
-          ...item,
-          retryCount: (item.retryCount || 0) + 1,
-        });
+        // Tăng retryCount trên danh sách mới nhất
+        try {
+          const latestRaw = await AsyncStorage.getItem(STAMP_OFFLINE_QUEUE_KEY);
+          if (latestRaw) {
+            const latestQueue: StampQueueBackgroundItem[] = JSON.parse(latestRaw);
+            const nextQueue = latestQueue.map(q =>
+              q.id === item.id ? { ...q, retryCount: (q.retryCount || 0) + 1 } : q
+            );
+            await AsyncStorage.setItem(STAMP_OFFLINE_QUEUE_KEY, JSON.stringify(nextQueue));
+          }
+        } catch {}
       }
     }
 
-    await AsyncStorage.setItem(STAMP_OFFLINE_QUEUE_KEY, JSON.stringify(remaining));
     return syncedCount;
   } catch (e) {
     console.warn('[StampQueue] Lỗi tiến trình đồng bộ ngầm:', e);
@@ -221,6 +436,7 @@ export async function syncSingleStampBackgroundItem(id: string): Promise<boolean
   const res = await submitStampPhotoToQueue({
     photoUri: target.photoUri,
     cropPhotoUri: target.cropPhotoUri,
+    extraPhotoUris: target.extraPhotoUris,
     palletStt: target.palletStt,
     palletTag: target.palletTag,
     palletNotes: target.palletNotes,
@@ -234,6 +450,10 @@ export async function syncSingleStampBackgroundItem(id: string): Promise<boolean
     // Tự động xóa file ảnh tạm trên bộ nhớ máy sau khi tải lên thành công
     deleteTempFileSafe(target.photoUri);
     deleteTempFileSafe(target.cropPhotoUri);
+    target.extraPhotoUris?.forEach(ex => {
+      deleteTempFileSafe(ex.photoUri);
+      deleteTempFileSafe(ex.cropPhotoUri);
+    });
 
     return true;
   }
@@ -581,6 +801,57 @@ export async function submitStampPhotoToQueue(params: SubmitStampQueueParams): P
     finalImageUrl = finalCropUrl || `data:image/jpeg;base64,${base64Data}`;
   }
 
+  // 2.6. Xử lý các ảnh phụ (chế độ Quét Nhanh Đa Ảnh 2-3 tấm) để AI tổng hợp và Web duyệt đối chiếu
+  const multiImageUrls: string[] = [finalImageUrl];
+  const multiCroppedUrls: string[] = [finalCropUrl || finalImageUrl];
+
+  if (params.extraPhotoUris && params.extraPhotoUris.length > 0) {
+    const safeExtras = params.extraPhotoUris.slice(0, 4);
+    for (let idx = 0; idx < safeExtras.length; idx++) {
+      const ex = safeExtras[idx];
+      try {
+        const srcUri = ex.cropPhotoUri || ex.photoUri;
+        if (!srcUri) continue;
+        const manipEx = await ImageManipulator.manipulateAsync(
+          srcUri,
+          [{ resize: { width: 900 } }],
+          { compress: 0.78, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+        );
+        if (!manipEx.base64) continue;
+
+        let uploadedUrl = '';
+        try {
+          const rawExBytes = decodeBase64ToArrayBuffer(manipEx.base64);
+          const exPath = `stamp-queue/${cleanStt}_${Date.now()}_p${idx + 2}.jpg`;
+          const { error: exUpErr } = await client.storage
+            .from('operation-images')
+            .upload(exPath, rawExBytes, { contentType: 'image/jpeg', upsert: true });
+          if (!exUpErr) {
+            const { data: exPub } = client.storage.from('operation-images').getPublicUrl(exPath);
+            uploadedUrl = normalizeStorageUrl(exPub?.publicUrl) || exPub?.publicUrl || '';
+          }
+        } catch {}
+
+        const finalExDataUrl = uploadedUrl || `data:image/jpeg;base64,${manipEx.base64}`;
+        multiImageUrls.push(finalExDataUrl);
+        multiCroppedUrls.push(`data:image/jpeg;base64,${manipEx.base64}`);
+      } catch (exErr) {
+        console.warn('[StampQueueMobile] Bỏ qua ảnh phụ lỗi nén:', exErr);
+      }
+    }
+  }
+
+  const hasMultiImages = multiImageUrls.length > 1 || multiCroppedUrls.length > 1;
+  const multiImagesMeta = hasMultiImages
+    ? {
+        multi_images: {
+          image_urls: multiImageUrls,
+          cropped_urls: multiCroppedUrls,
+        },
+        ai_image_count: multiCroppedUrls.length,
+      }
+    : null;
+
   // 3. Insert vào bảng stamp_scan_queue
   const insertPayload: any = {
     system_code: systemCode,
@@ -598,6 +869,7 @@ export async function submitStampPhotoToQueue(params: SubmitStampQueueParams): P
     stamp_line2: params.stamp_line2 || null,
     created_by: userId,
     created_by_name: userName,
+    ...(multiImagesMeta ? { decoded_json: multiImagesMeta } : {}),
   };
 
   if (params.stamp_line1 && params.stamp_line2) {
@@ -697,12 +969,23 @@ async function resolveImageToBase64Mobile(urlOrData: string): Promise<{ base64: 
 }
 
 async function callGeminiStampOcrMobile(params: {
-  imageBase64: string;
-  mimeType: string;
+  imageBase64?: string;
+  mimeType?: string;
+  images?: Array<{ base64: string; mimeType: string }>;
   apiKeys: string[];
   model: string;
-}): Promise<{ line1: string; line2: string }> {
-  const { imageBase64, mimeType, apiKeys, model } = params;
+}): Promise<{ line1: string; line2: string; allLine2?: string[]; confidence?: number; uncertainNotes?: string; imageCount: number }> {
+  const { imageBase64, mimeType = 'image/jpeg', images, apiKeys, model } = params;
+  const imageList =
+    images && images.length > 0
+      ? images.slice(0, 5)
+      : imageBase64
+        ? [{ base64: imageBase64, mimeType }]
+        : [];
+  if (imageList.length === 0) {
+    throw new Error('Thiếu dữ liệu ảnh để gửi Gemini AI');
+  }
+
   const candidateModels = Array.from(
     new Set([
       model,
@@ -714,14 +997,29 @@ async function callGeminiStampOcrMobile(params: {
     ])
   ).filter(Boolean);
 
-  const prompt = [
-    'Bạn là hệ thống OCR công nghiệp chuyên đọc dấu mực đóng trên thùng carton.',
-    'Trong ảnh có 2 dòng chữ số đóng dấu mực gần nhau:',
-    '- Dòng 1 (mã sản phẩm): thường gồm 12 chữ số, dấu gạch ngang "-", và 1 chữ số cuối (ví dụ: 102020301001-0 hoặc 102010402001-0).',
-    '- Dòng 2 (dãy số truy xuất nguồn gốc): gồm 16 chữ số liền nhau (ví dụ: 2031103112600066 hoặc 2281021102600066).',
-    'Hãy bỏ qua hoàn toàn các chữ/số watermark thời gian camera hoặc ký tự không thuộc dấu mực.',
-    'Trả về JSON thuần theo đúng schema: {"line1": "...", "line2": "..."} (chỉ chứa chữ số 0-9 và dấu "-" ở line1, không giải thích thêm).',
-  ].join('\n');
+  const isMultiShot = imageList.length > 1;
+  const prompt = isMultiShot
+    ? [
+        `Bạn là hệ thống OCR công nghiệp chuyên đọc dấu mực đóng trên thùng carton trong kho đông lạnh.`,
+        `Bạn được cung cấp ${imageList.length} ảnh chụp từ các thùng trên CÙNG MỘT PALLET (ảnh có thể bị bọc màng co, hơi lóa, nghiêng hoặc nhòe ở một vài đoạn khác nhau).`,
+        'Quy tắc cực kỳ quan trọng:',
+        '1) DÒNG 1 (mã sản phẩm, 12 chữ số + "-" + 1 chữ số cuối, vd: 102020301001-0): Đa số các thùng trên cùng pallet là CÙNG 1 SẢN PHẨM → hãy đối chiếu chéo từng chữ số giữa tất cả các ảnh để ghép ra 1 mã Dòng 1 chính xác nhất.',
+        '2) DÒNG 2 (dãy 16 chữ số truy xuất nguồn gốc chứa ngày đóng gói & ngày nhập NL, vd: 2031103112600066): CÁC THÙNG KHÁC NHAU CÓ THỂ CÓ NGÀY THÁNG KHÁC NHAU! TUYỆT ĐỐI KHÔNG trộn chữ số ngày tháng giữa 2 ảnh có ngày khác nhau. Hãy đọc Dòng 2 của từng ảnh, đưa Dòng 2 rõ nhất vào "line2" và liệt kê TẤT CẢ các Dòng 2 hợp lệ (đã loại trùng) vào mảng "allLine2".',
+        'Hãy bỏ qua hoàn toàn các chữ/số watermark thời gian camera hoặc ký tự không thuộc dấu mực.',
+        'Trả về JSON thuần theo đúng schema: {"line1": "...", "line2": "...", "allLine2": ["...", "..."], "confidence": 95, "uncertainNotes": ""}.',
+      ].join('\n')
+    : [
+        'Bạn là hệ thống OCR công nghiệp chuyên đọc dấu mực đóng trên thùng carton.',
+        'Trong ảnh có 2 dòng chữ số đóng dấu mực gần nhau:',
+        '- Dòng 1 (mã sản phẩm): thường gồm 12 chữ số, dấu gạch ngang "-", và 1 chữ số cuối (ví dụ: 102020301001-0 hoặc 102010402001-0).',
+        '- Dòng 2 (dãy số truy xuất nguồn gốc): gồm 16 chữ số liền nhau (ví dụ: 2031103112600066 hoặc 2281021102600066).',
+        'Hãy bỏ qua hoàn toàn các chữ/số watermark thời gian camera hoặc ký tự không thuộc dấu mực.',
+        'Trả về JSON thuần theo đúng schema: {"line1": "...", "line2": "...", "confidence": 95, "uncertainNotes": ""} (chỉ chứa chữ số 0-9 và dấu "-" ở line1, không giải thích thêm).',
+      ].join('\n');
+
+  const imageParts = imageList.map(img => ({
+    inlineData: { mimeType: img.mimeType, data: img.base64 },
+  }));
 
   let lastErr: any = null;
 
@@ -737,10 +1035,7 @@ async function callGeminiStampOcrMobile(params: {
           body: JSON.stringify({
             contents: [
               {
-                parts: [
-                  { text: prompt },
-                  { inlineData: { mimeType, data: imageBase64 } },
-                ],
+                parts: [{ text: prompt }, ...imageParts],
               },
             ],
             generationConfig: {
@@ -770,7 +1065,23 @@ async function callGeminiStampOcrMobile(params: {
 
         const line1 = cleanMobileStampLine(parsed?.line1 || '');
         const line2 = cleanMobileStampLine(parsed?.line2 || '').replace(/-/g, '');
-        return { line1, line2 };
+        const rawAllLine2: string[] = Array.isArray(parsed?.allLine2)
+          ? parsed.allLine2
+              .map((v: any) => cleanMobileStampLine(v || '').replace(/-/g, ''))
+              .filter((s: string) => s.length >= 10)
+          : [];
+        const allLine2 = Array.from(new Set([line2, ...rawAllLine2].filter(Boolean)));
+        const rawConf = Number(parsed?.confidence);
+        const confidence = !isNaN(rawConf) ? Math.max(0, Math.min(100, Math.round(rawConf))) : undefined;
+        const uncertainNotes = typeof parsed?.uncertainNotes === 'string' ? parsed.uncertainNotes.trim() : undefined;
+        return {
+          line1,
+          line2,
+          allLine2: allLine2.length > 0 ? allLine2 : undefined,
+          confidence,
+          uncertainNotes: uncertainNotes || undefined,
+          imageCount: imageList.length,
+        };
       } catch (e: any) {
         lastErr = e;
       }
@@ -863,16 +1174,52 @@ export async function triggerDecodeStampFromApp(ids?: string[]): Promise<{
 
     for (const item of queueItems) {
       try {
-        const targetImg = item.cropped_image_url || item.image_url;
-        const imgData = await resolveImageToBase64Mobile(targetImg);
+        const existingMulti = item.decoded_json?.multi_images;
+        const candidateUrls: string[] = [];
+        if (existingMulti) {
+          const crops = Array.isArray(existingMulti.cropped_urls) ? existingMulti.cropped_urls : [];
+          const fulls = Array.isArray(existingMulti.image_urls) ? existingMulti.image_urls : [];
+          const src = crops.length > 0 ? crops : fulls;
+          src.forEach((u: any) => {
+            if (typeof u === 'string' && u.trim() && !candidateUrls.includes(u.trim())) {
+              candidateUrls.push(u.trim());
+            }
+          });
+        }
+
+        const loadedImages: Array<{ base64: string; mimeType: string }> = [];
+        if (candidateUrls.length > 1) {
+          for (const u of candidateUrls.slice(0, 5)) {
+            try {
+              loadedImages.push(await resolveImageToBase64Mobile(u));
+            } catch {}
+          }
+        }
+        if (loadedImages.length === 0) {
+          const targetImg = item.cropped_image_url || item.image_url;
+          loadedImages.push(await resolveImageToBase64Mobile(targetImg));
+        }
+
         const ocrRes = await callGeminiStampOcrMobile({
-          imageBase64: imgData.base64,
-          mimeType: imgData.mimeType,
+          images: loadedImages,
           apiKeys,
           model,
         });
 
         const dec = decodeStamp(ocrRes.line1, ocrRes.line2, dictMap, activeFormat);
+        const multiLine2List =
+          ocrRes.allLine2 && ocrRes.allLine2.length > 1
+            ? ocrRes.allLine2.map(l2 => {
+                const d2 = decodeStamp(ocrRes.line1, l2, dictMap, activeFormat);
+                return {
+                  line2: l2,
+                  packagingDateStr: d2.packaging_date || '',
+                  rawMaterialDateStr: d2.raw_material_date || d2.inbound_date || '',
+                  supplierName: d2.supplier_name || '',
+                  provinceName: d2.province_name || '',
+                };
+              })
+            : undefined;
         const decodedPayload = {
           isStamp: true,
           stampLine1: ocrRes.line1,
@@ -888,6 +1235,11 @@ export async function triggerDecodeStampFromApp(ids?: string[]): Promise<{
           supplierCode: dec.supplier_code || '',
           supplierName: dec.supplier_name || '',
           provinceName: dec.province_name || '',
+          ...(existingMulti ? { multi_images: existingMulti } : {}),
+          ...(multiLine2List ? { multi_line2_list: multiLine2List } : {}),
+          ai_confidence: ocrRes.confidence ?? null,
+          ai_uncertain_notes: ocrRes.uncertainNotes || null,
+          ai_image_count: ocrRes.imageCount,
         };
 
         await client

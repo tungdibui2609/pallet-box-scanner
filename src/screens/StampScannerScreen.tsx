@@ -30,12 +30,20 @@ import {
   uploadMobileStampImageToGoogleDrive,
   enqueueStampPhotoForBackgroundSync,
   processBackgroundStampQueue,
+  subscribeStampCorpusUpdated,
 } from '../services/stampQueueService';
 import {
   getDefaultTargetBoxQty,
   getAutoCompletePalletOnFull,
   setAutoCompletePalletOnFull,
+  getStampPalletStickyData,
+  saveStampPalletStickyData,
+  getStampPureVoiceMode,
+  setStampPureVoiceMode,
+  subscribeStampPureVoiceMode,
 } from '../services/appSettings';
+import { getNextSTT } from '../utils/numberUtils';
+import { suggestLine1Fixes, suggestLine2Fixes, diagnoseLine2Errors } from '../utils/stampSmartSuggest';
 
 let VolumeManager: any = null;
 if (NativeModules && NativeModules.VolumeManager) {
@@ -93,7 +101,24 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     };
   }, []);
 
-  const isCameraRunning = cameraEnabled && isAppActive && !!activePallet;
+  const [stampPureVoiceMode, setStampPureVoiceModeState] = useState(false);
+  const [pinPureLine1, setPinPureLine1] = useState(true);
+
+  useEffect(() => {
+    void getStampPureVoiceMode().then(setStampPureVoiceModeState);
+    const unsubMode = subscribeStampPureVoiceMode(val => {
+      setStampPureVoiceModeState(val);
+    });
+    const unsubCorpus = subscribeStampCorpusUpdated(corpus => {
+      setHistoricalStampCorpus(corpus);
+    });
+    return () => {
+      unsubMode();
+      unsubCorpus();
+    };
+  }, []);
+
+  const isCameraRunning = cameraEnabled && isAppActive && !!activePallet && !stampPureVoiceMode;
   const lastVolumeRef = useRef<number>(0.5);
   const captureHandlerRef = useRef<() => void>(() => {});
 
@@ -146,31 +171,105 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
   const [defaultTargetQty, setDefaultTargetQty] = useState(30);
   const [newTargetQty, setNewTargetQty] = useState('30');
   const [autoCompleteOnFull, setAutoCompleteOnFull] = useState(true);
+  const [rememberPalletInfo, setRememberPalletInfo] = useState(false);
+  const [lastSavedStt, setLastSavedStt] = useState('');
+
+  // Chế độ Quét Nhanh Kho Đông (2-3 ảnh liên tiếp -> AI tổng hợp & tự nhảy STT+1)
+  const [quickStampMode, setQuickStampMode] = useState(false);
+  const [quickShots, setQuickShots] = useState<Array<{ id: string; photoUri: string; cropUri: string | null }>>([]);
+  const [quickBoxCount, setQuickBoxCount] = useState('30');
+  const [quickBoxWeight, setQuickBoxWeight] = useState('20');
+  const [isQuickCapturing, setIsQuickCapturing] = useState(false);
+  const [isQuickSubmitting, setIsQuickSubmitting] = useState(false);
+
+  useEffect(() => {
+    setQuickBoxCount(String(activePallet?.target_qty || defaultTargetQty || 30));
+  }, [activePallet?.id, activePallet?.target_qty, defaultTargetQty]);
 
   useEffect(() => {
     void (async () => {
-      const [def, autoChot] = await Promise.all([
+      const [def, autoChot, sticky, savedQuick] = await Promise.all([
         getDefaultTargetBoxQty(),
-        getAutoCompletePalletOnFull()
+        getAutoCompletePalletOnFull(),
+        getStampPalletStickyData(),
+        AsyncStorage.getItem('config_quick_stamp_mode'),
       ]);
       setDefaultTargetQty(def);
-      setNewTargetQty(String(def));
+      setNewTargetQty(String(sticky.enabled ? (sticky.targetQty || def) : def));
       setAutoCompleteOnFull(autoChot);
+      setRememberPalletInfo(sticky.enabled);
+      setLastSavedStt(sticky.lastStt || '');
+      if (savedQuick === 'true') {
+        setQuickStampMode(true);
+      }
     })();
   }, []);
 
+  const handleToggleQuickStampMode = async () => {
+    const next = !quickStampMode;
+    setQuickStampMode(next);
+    try {
+      await AsyncStorage.setItem('config_quick_stamp_mode', next ? 'true' : 'false');
+    } catch {}
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    triggerSuccessBanner(
+      next
+        ? '⚡ Đã BẬT Quét Nhanh: Chụp 1-3 ảnh → 1 nút Xong tự nhảy STT+1'
+        : 'Đã TẮT Quét Nhanh: Quay về quy trình quét chuẩn'
+    );
+  };
+
+  const persistPalletStickyOnUse = async (
+    code: string,
+    qty: number,
+    tag?: string | null,
+    notes?: string | null
+  ) => {
+    const clean = (code || '').trim().toUpperCase();
+    if (!clean) return;
+    setLastSavedStt(clean);
+    await saveStampPalletStickyData({
+      enabled: rememberPalletInfo,
+      lastStt: clean,
+      ...(rememberPalletInfo
+        ? {
+            targetQty: qty || defaultTargetQty,
+            tag: (tag || '').trim(),
+            notes: (notes || '').trim(),
+          }
+        : {}),
+    });
+  };
+
   const openNewPalletModal = async (palletToEdit?: Pallet | null) => {
     const targetPallet = palletToEdit !== undefined ? palletToEdit : activePallet;
-    const [def, autoChot] = await Promise.all([
+    const [def, autoChot, sticky] = await Promise.all([
       getDefaultTargetBoxQty(),
-      getAutoCompletePalletOnFull()
+      getAutoCompletePalletOnFull(),
+      getStampPalletStickyData(),
     ]);
     setDefaultTargetQty(def);
     setAutoCompleteOnFull(autoChot);
-    setNewPalletCode(targetPallet?.code || '');
-    setNewPalletTag(targetPallet?.tag || '');
-    setNewPalletNotes(targetPallet?.notes || '');
-    setNewTargetQty(String(targetPallet?.target_qty || def));
+    setRememberPalletInfo(sticky.enabled);
+    setLastSavedStt(sticky.lastStt || '');
+
+    if (targetPallet) {
+      setNewPalletCode(targetPallet.code || '');
+      setNewPalletTag(targetPallet.tag || '');
+      setNewPalletNotes(targetPallet.notes || '');
+      setNewTargetQty(String(targetPallet.target_qty || def));
+    } else if (sticky.enabled) {
+      const nextStt = sticky.lastStt ? getNextSTT(sticky.lastStt) : '';
+      setNewPalletCode(nextStt);
+      setNewPalletTag(sticky.tag || '');
+      setNewPalletNotes(sticky.notes || '');
+      setNewTargetQty(String(sticky.targetQty || def));
+    } else {
+      setNewPalletCode('');
+      setNewPalletTag('');
+      setNewPalletNotes('');
+      setNewTargetQty(String(def));
+    }
     setIsNewPalletModal(true);
   };
 
@@ -180,18 +279,547 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     await setAutoCompletePalletOnFull(next);
   };
 
+  const handleToggleRememberPalletInfo = async () => {
+    const next = !rememberPalletInfo;
+    setRememberPalletInfo(next);
+    const qty = parseInt(newTargetQty, 10) || defaultTargetQty;
+    await saveStampPalletStickyData({
+      enabled: next,
+      ...(next
+        ? {
+            targetQty: qty,
+            tag: newPalletTag.trim(),
+            notes: newPalletNotes.trim(),
+          }
+        : {}),
+    });
+  };
+
   // Stamp Scanned Confirmation Modal
   const [pendingStamp, setPendingStamp] = useState<ParsedStampData | null>(null);
   const [pendingWeight, setPendingWeight] = useState('20');
   const [pendingCount, setPendingCount] = useState('1');
   const [isSaving, setIsSaving] = useState(false);
 
-  // Manual Input Modal
+  // Manual Input Modal (hỗ trợ đọc giọng nói trực tiếp bằng nút Mic + gợi ý 10 dãy số trong ngày + nhiều dòng D1/D2 tự bù trừ SL)
   const [isManualModal, setIsManualModal] = useState(false);
-  const [manualLine1, setManualLine1] = useState('10102010204001');
-  const [manualLine2, setManualLine2] = useState('1110926001471609');
+  const [manualLine1, setManualLine1] = useState('');
+  const [manualLine2, setManualLine2] = useState('');
+  const [extraLine1Rows, setExtraLine1Rows] = useState<Array<{ id: string; value: string; qty: string }>>([]);
+  const [extraLine2Rows, setExtraLine2Rows] = useState<Array<{ id: string; value: string; qty: string }>>([]);
+  const [focusedRowTarget, setFocusedRowTarget] = useState<{ group: 'line1' | 'line2'; extraId: string | null }>({
+    group: 'line1',
+    extraId: null,
+  });
+  const [activeSuggestInputKey, setActiveSuggestInputKey] = useState<string | null>(null);
+  const [pureProofPhotoUri, setPureProofPhotoUri] = useState<string | null>(null);
+  const [lastManualLine1, setLastManualLine1] = useState('');
   const [manualWeight, setManualWeight] = useState('20');
   const [manualCount, setManualCount] = useState('1');
+  const [dailyStampHistory, setDailyStampHistory] = useState<
+    Array<{ line1: string; line2: string; productTitle: string; traceSummary: string; updatedAt: string }>
+  >([]);
+  const [historicalStampCorpus, setHistoricalStampCorpus] = useState<{
+    line1List: Array<{ line1: string; productTitle?: string }>;
+    line2List: string[];
+  }>({ line1List: [], line2List: [] });
+  const [activeVoiceField, setActiveVoiceField] = useState<string | null>(null);
+  const activeVoiceFieldRef = useRef<string | null>(null);
+  const manualLine1InputRef = useRef<any>(null);
+  const manualLine2InputRef = useRef<any>(null);
+  const extraRowInputRefs = useRef<Record<string, any>>({});
+
+  const DAILY_STAMP_HISTORY_KEY = 'daily_stamp_history_v1';
+  const getTodayKey = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const raw = await AsyncStorage.getItem(DAILY_STAMP_HISTORY_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.date === getTodayKey() && Array.isArray(parsed.items)) {
+            setDailyStampHistory(parsed.items.slice(0, 10));
+            if (parsed.items[0]?.line1) {
+              setLastManualLine1(parsed.items[0].line1);
+            }
+          }
+        }
+      } catch {}
+
+      // 1. Nạp cache lịch sử dấu đóng đã đồng bộ từ Server + SQLite local (boxes & cloud_boxes_cache - dữ liệu LOT đã tải về)
+      const l1Map = new Map<string, { line1: string; productTitle?: string }>();
+      const l2Set = new Set<string>();
+      const normL1Key = (raw: string) => {
+        const d = String(raw || '').replace(/[^0-9]/g, '');
+        if (!d) return '';
+        return d.length > 12 ? `${d.slice(0, 12)}-${d.slice(12)}` : d;
+      };
+      const addL1 = (raw: string, title?: string) => {
+        const k = normL1Key(raw);
+        if (!k || k.replace(/[^0-9]/g, '').length < 10) return;
+        const existing = l1Map.get(k);
+        if (!existing) {
+          l1Map.set(k, { line1: k, productTitle: title || undefined });
+        } else if (!existing.productTitle && title) {
+          l1Map.set(k, { line1: k, productTitle: title });
+        }
+      };
+
+      // 1a. Ưu tiên cao nhất: các thùng vừa quét trong SQLite local (bảng boxes)
+      try {
+        const db = await getDb();
+        const localBoxes = await db.getAllAsync<{ stamp_line1: string | null; stamp_line2: string | null; product_name: string | null }>(
+          `SELECT stamp_line1, stamp_line2, product_name FROM boxes WHERE (stamp_line1 IS NOT NULL AND stamp_line1 != '') OR (stamp_line2 IS NOT NULL AND stamp_line2 != '') ORDER BY created_at DESC LIMIT 300`
+        );
+        localBoxes.forEach(r => {
+          if (r.stamp_line1 && r.stamp_line1 !== 'CHỜ GIẢI MÃ AI') {
+            addL1(r.stamp_line1, r.product_name || undefined);
+          }
+          const l2 = String(r.stamp_line2 || '').replace(/[^0-9]/g, '');
+          if (l2.length === 16) l2Set.add(l2);
+        });
+      } catch {}
+
+      // 1b. Dữ liệu con dấu đã tải về trong AsyncStorage
+      try {
+        const cachedCloud = await AsyncStorage.getItem('cached_stamp_corpus_v1');
+        if (cachedCloud) {
+          const parsedCloud = JSON.parse(cachedCloud);
+          if (Array.isArray(parsedCloud?.line1List)) {
+            parsedCloud.line1List.forEach((x: any) => {
+              if (x?.line1) addL1(x.line1, x.productTitle || undefined);
+            });
+          }
+          if (Array.isArray(parsedCloud?.line2List)) {
+            parsedCloud.line2List.forEach((x: any) => {
+              const l2 = String(x || '').replace(/[^0-9]/g, '');
+              if (l2.length === 16) l2Set.add(l2);
+            });
+          }
+        }
+      } catch {}
+
+      // 1c. Dữ liệu LOT & tem thùng đã tải về ngoại tuyến (bảng cloud_boxes_cache)
+      try {
+        const db = await getDb();
+        const cloudBoxes = await db.getAllAsync<{ stamp_line1: string | null; stamp_line2: string | null; product_name: string | null }>(
+          `SELECT stamp_line1, stamp_line2, product_name FROM cloud_boxes_cache WHERE (stamp_line1 IS NOT NULL AND stamp_line1 != '') OR (stamp_line2 IS NOT NULL AND stamp_line2 != '') ORDER BY created_at DESC LIMIT 600`
+        );
+        cloudBoxes.forEach(r => {
+          if (r.stamp_line1 && r.stamp_line1 !== 'CHỜ GIẢI MÃ AI') {
+            addL1(r.stamp_line1, r.product_name || undefined);
+          }
+          const l2 = String(r.stamp_line2 || '').replace(/[^0-9]/g, '');
+          if (l2.length === 16) l2Set.add(l2);
+        });
+      } catch {}
+
+      setHistoricalStampCorpus({
+        line1List: Array.from(l1Map.values()),
+        line2List: Array.from(l2Set),
+      });
+
+      // Tự động điền sẵn cặp Dòng 1 & Dòng 2 của lần quét gần nhất khi mới mở màn hình (nếu ô đang trống)
+      const latestL1 = Array.from(l1Map.values())[0]?.line1 || '';
+      const latestL2 = Array.from(l2Set)[0] || '';
+      if (latestL1) {
+        setManualLine1(prev => (prev ? prev : latestL1));
+        setLastManualLine1(prev => (prev ? prev : latestL1));
+      }
+      if (latestL2) {
+        setManualLine2(prev => (prev ? prev : latestL2));
+      }
+
+      // 2. Nếu có mạng: gọi 1 RPC siêu nhẹ (~1 KB) lấy toàn bộ lịch sử dấu đóng duy nhất đã gộp trùng trên Server
+      try {
+        const client = await getSupabaseClient();
+        const rpcRes = await client.rpc('get_distinct_stamp_corpus', { p_system_code: 'KHO_DONG_LANH' });
+        if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+          const dataObj: any = rpcRes.data;
+          let hasNew = false;
+          if (Array.isArray(dataObj.line1List)) {
+            dataObj.line1List.forEach((x: any) => {
+              if (x?.line1) {
+                const beforeSize = l1Map.size;
+                addL1(String(x.line1), x.productTitle || undefined);
+                if (l1Map.size > beforeSize) hasNew = true;
+              }
+            });
+          }
+          if (Array.isArray(dataObj.line2List)) {
+            dataObj.line2List.forEach((x: any) => {
+              const l2 = String(x || '').replace(/[^0-9]/g, '');
+              if (l2.length === 16 && !l2Set.has(l2)) {
+                l2Set.add(l2);
+                hasNew = true;
+              }
+            });
+          }
+          if (hasNew || l2Set.size > 0) {
+            const merged = {
+              line1List: Array.from(l1Map.values()).slice(0, 500),
+              line2List: Array.from(l2Set).slice(0, 1000),
+            };
+            setHistoricalStampCorpus(merged);
+            if (merged.line1List[0]?.line1) {
+              setManualLine1(prev => (prev ? prev : merged.line1List[0].line1));
+              setLastManualLine1(prev => (prev ? prev : merged.line1List[0].line1));
+            }
+            if (merged.line2List[0]) {
+              setManualLine2(prev => (prev ? prev : merged.line2List[0]));
+            }
+            await AsyncStorage.setItem('cached_stamp_corpus_v1', JSON.stringify(merged));
+          }
+        }
+      } catch {}
+    })();
+  }, []);
+
+  const recordDailyStampHistory = async (
+    line1: string,
+    line2: string,
+    productTitle?: string | null,
+    traceSummary?: string | null
+  ) => {
+    const l1 = (line1 || '').trim();
+    const l2 = (line2 || '').trim();
+    if (!l1 && !l2) return;
+    const today = getTodayKey();
+    setDailyStampHistory(prev => {
+      const deduped = prev.filter(item => !(item.line1 === l1 && item.line2 === l2));
+      const next = [
+        {
+          line1: l1,
+          line2: l2,
+          productTitle: (productTitle || '').trim(),
+          traceSummary: (traceSummary || '').trim(),
+          updatedAt: new Date().toISOString(),
+        },
+        ...deduped,
+      ].slice(0, 10);
+      AsyncStorage.setItem(DAILY_STAMP_HISTORY_KEY, JSON.stringify({ date: today, items: next })).catch(() => {});
+      return next;
+    });
+  };
+
+  const getOptionalSpeechModule = () => {
+    try {
+      // Kiểm tra bằng requireOptionalNativeModule trước để trong Expo Go trả về null êm ru, không ném RedBox Error
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { requireOptionalNativeModule } = require('expo-modules-core');
+      const nativeMod = requireOptionalNativeModule?.('ExpoSpeechRecognition');
+      if (!nativeMod) return null;
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      return require('expo-speech-recognition')?.ExpoSpeechRecognitionModule || null;
+    } catch {
+      return null;
+    }
+  };
+
+  const stopManualSpeech = () => {
+    try {
+      const mod = getOptionalSpeechModule();
+      mod?.stop?.();
+    } catch {}
+    activeVoiceFieldRef.current = null;
+    setActiveVoiceField(null);
+  };
+
+  useEffect(() => {
+    let subs: Array<{ remove?: () => void }> = [];
+    try {
+      const mod = getOptionalSpeechModule();
+      if (mod?.addListener) {
+        subs = [
+          mod.addListener('result', (event: any) => {
+            const field = activeVoiceFieldRef.current;
+            if (!field) return;
+            const transcript = String(event?.results?.[0]?.transcript || '');
+            if (!transcript) return;
+            const isL1 = field === 'line1' || field.startsWith('line1_extra:');
+            const cleaned = sanitizeVoiceStampInput(transcript, isL1);
+            if (field === 'line1') {
+              setManualLine1(cleaned);
+            } else if (field === 'line2') {
+              setManualLine2(cleaned);
+            } else if (field.startsWith('line1_extra:')) {
+              const rowId = field.slice('line1_extra:'.length);
+              setExtraLine1Rows(prev => prev.map(r => (r.id === rowId ? { ...r, value: cleaned } : r)));
+            } else if (field.startsWith('line2_extra:')) {
+              const rowId = field.slice('line2_extra:'.length);
+              setExtraLine2Rows(prev => prev.map(r => (r.id === rowId ? { ...r, value: cleaned } : r)));
+            }
+          }),
+          mod.addListener('end', () => {
+            activeVoiceFieldRef.current = null;
+            setActiveVoiceField(null);
+          }),
+          mod.addListener('error', () => {
+            activeVoiceFieldRef.current = null;
+            setActiveVoiceField(null);
+          }),
+        ];
+      }
+    } catch {}
+    return () => {
+      subs.forEach(s => {
+        try {
+          s?.remove?.();
+        } catch {}
+      });
+    };
+  }, []);
+
+  const focusVoiceTargetInput = (field: string) => {
+    if (field === 'line1') manualLine1InputRef.current?.focus();
+    else if (field === 'line2') manualLine2InputRef.current?.focus();
+    else extraRowInputRefs.current[field]?.focus();
+  };
+
+  const handleToggleManualVoice = async (field: string) => {
+    setActiveSuggestInputKey(field);
+    if (activeVoiceFieldRef.current === field) {
+      stopManualSpeech();
+      return;
+    }
+    if (activeVoiceFieldRef.current) {
+      stopManualSpeech();
+    }
+
+    const mod = getOptionalSpeechModule();
+    if (!mod || typeof mod.start !== 'function') {
+      // Đang chạy trong Expo Go (chưa build APK): nhảy con trỏ vào đúng ô để dùng Mic bàn phím Gboard
+      focusVoiceTargetInput(field);
+      triggerSuccessBanner('🎤 Expo Go: bấm Mic góc phải bàn phím (Bản APK sẽ thu trực tiếp không bật phím)');
+      return;
+    }
+
+    try {
+      const perm = await mod.requestPermissionsAsync();
+      if (!perm?.granted) {
+        Alert.alert('Thiếu quyền Micro', 'Vui lòng cấp quyền Micro để đọc dãy số trực tiếp.');
+        return;
+      }
+      Keyboard.dismiss();
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      activeVoiceFieldRef.current = field;
+      setActiveVoiceField(field);
+      mod.start({
+        lang: 'vi-VN',
+        interimResults: true,
+        continuous: false,
+      });
+    } catch {
+      focusVoiceTargetInput(field);
+    }
+  };
+
+  const handleAddExtraLine1Row = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const newId = `l1_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    setExtraLine1Rows(prev => [...prev, { id: newId, value: '', qty: '' }]);
+    setFocusedRowTarget({ group: 'line1', extraId: newId });
+    setActiveSuggestInputKey(`line1_extra:${newId}`);
+  };
+
+  const handleAddExtraLine2Row = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const newId = `l2_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    setExtraLine2Rows(prev => [...prev, { id: newId, value: '', qty: '' }]);
+    setFocusedRowTarget({ group: 'line2', extraId: newId });
+    setActiveSuggestInputKey(`line2_extra:${newId}`);
+  };
+
+  const handleApplyDailyHistoryChip = (h: { line1: string; line2: string }, onlyL1 = false) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    Keyboard.dismiss();
+    if (onlyL1) {
+      if (focusedRowTarget.group === 'line1' && focusedRowTarget.extraId) {
+        const exists = extraLine1Rows.some(r => r.id === focusedRowTarget.extraId);
+        if (exists) {
+          setExtraLine1Rows(prev => prev.map(r => (r.id === focusedRowTarget.extraId ? { ...r, value: h.line1 } : r)));
+          return;
+        }
+      }
+      const emptyL1 = extraLine1Rows.find(r => !r.value.trim());
+      if (emptyL1) {
+        setExtraLine1Rows(prev => prev.map(r => (r.id === emptyL1.id ? { ...r, value: h.line1 } : r)));
+        return;
+      }
+      setManualLine1(h.line1);
+      return;
+    }
+
+    if (focusedRowTarget.group === 'line1' && focusedRowTarget.extraId) {
+      const exists = extraLine1Rows.some(r => r.id === focusedRowTarget.extraId);
+      if (exists) {
+        setExtraLine1Rows(prev => prev.map(r => (r.id === focusedRowTarget.extraId ? { ...r, value: h.line1 } : r)));
+        if (!manualLine2.trim() && h.line2) setManualLine2(h.line2);
+        return;
+      }
+    }
+    if (focusedRowTarget.group === 'line2' && focusedRowTarget.extraId) {
+      const exists = extraLine2Rows.some(r => r.id === focusedRowTarget.extraId);
+      if (exists) {
+        setExtraLine2Rows(prev => prev.map(r => (r.id === focusedRowTarget.extraId ? { ...r, value: h.line2 } : r)));
+        if (!manualLine1.trim() && h.line1) setManualLine1(h.line1);
+        return;
+      }
+    }
+    const emptyL1 = extraLine1Rows.find(r => !r.value.trim());
+    if (emptyL1) {
+      setExtraLine1Rows(prev => prev.map(r => (r.id === emptyL1.id ? { ...r, value: h.line1 } : r)));
+      if (!manualLine2.trim() && h.line2) setManualLine2(h.line2);
+      return;
+    }
+    const emptyL2 = extraLine2Rows.find(r => !r.value.trim());
+    if (emptyL2) {
+      setExtraLine2Rows(prev => prev.map(r => (r.id === emptyL2.id ? { ...r, value: h.line2 } : r)));
+      if (!manualLine1.trim() && h.line1) setManualLine1(h.line1);
+      return;
+    }
+    setManualLine1(h.line1);
+    setManualLine2(h.line2);
+  };
+
+  const handlePrimaryQtyManualEdit = (group: 'line1' | 'line2', rawText: string, totalTarget: number) => {
+    const cleanNum = parseInt(rawText.replace(/[^0-9]/g, ''), 10);
+    const pQty = isNaN(cleanNum) ? 0 : Math.min(totalTarget, Math.max(0, cleanNum));
+    if (group === 'line1') {
+      setExtraLine1Rows(prev => {
+        if (prev.length === 0) return prev;
+        const othersExceptFirst = prev.slice(1).reduce((acc, r) => acc + (parseInt(r.qty, 10) || 0), 0);
+        const remForFirstExtra = Math.max(0, totalTarget - pQty - othersExceptFirst);
+        return prev.map((r, i) => (i === 0 ? { ...r, qty: String(remForFirstExtra) } : r));
+      });
+    } else {
+      setExtraLine2Rows(prev => {
+        if (prev.length === 0) return prev;
+        const othersExceptFirst = prev.slice(1).reduce((acc, r) => acc + (parseInt(r.qty, 10) || 0), 0);
+        const remForFirstExtra = Math.max(0, totalTarget - pQty - othersExceptFirst);
+        return prev.map((r, i) => (i === 0 ? { ...r, qty: String(remForFirstExtra) } : r));
+      });
+    }
+  };
+
+  const buildStampBatchesFromMultiRows = (totalTarget: number): {
+    batches: Array<{ line1: string; line2: string; count: number }>;
+    error?: string;
+  } => {
+    const cleanL1 = sanitizeVoiceStampInput(manualLine1, true);
+    const cleanL2 = sanitizeVoiceStampInput(manualLine2, false);
+    const sumExtraL1 = extraLine1Rows.reduce((acc, r) => acc + (parseInt(r.qty, 10) || 0), 0);
+    const sumExtraL2 = extraLine2Rows.reduce((acc, r) => acc + (parseInt(r.qty, 10) || 0), 0);
+    const l1PrimaryQty = Math.max(0, totalTarget - sumExtraL1);
+    const l2PrimaryQty = Math.max(0, totalTarget - sumExtraL2);
+
+    for (let i = 0; i < extraLine1Rows.length; i++) {
+      const r = extraLine1Rows[i];
+      const v = sanitizeVoiceStampInput(r.value, true);
+      const q = parseInt(r.qty, 10) || 0;
+      if (v && q <= 0) {
+        return { batches: [], error: `Vui lòng nhập số lượng thùng (SL) cho Dòng 1 #${i + 2}.` };
+      }
+      if (!v && q > 0) {
+        return { batches: [], error: `Vui lòng nhập mã số cho Dòng 1 #${i + 2} (đang điền ${q} thùng).` };
+      }
+    }
+
+    for (let j = 0; j < extraLine2Rows.length; j++) {
+      const r = extraLine2Rows[j];
+      const v = sanitizeVoiceStampInput(r.value, false);
+      const q = parseInt(r.qty, 10) || 0;
+      if (v && q <= 0) {
+        return { batches: [], error: `Vui lòng nhập số lượng thùng (SL) cho Dòng 2 #${j + 2}.` };
+      }
+      if (!v && q > 0) {
+        return { batches: [], error: `Vui lòng nhập dãy 16 số cho Dòng 2 #${j + 2} (đang điền ${q} thùng).` };
+      }
+    }
+
+    const activeExtraL1 = extraLine1Rows
+      .map(r => ({ value: sanitizeVoiceStampInput(r.value, true), qty: parseInt(r.qty, 10) || 0 }))
+      .filter(r => r.value && r.qty > 0);
+    const activeExtraL2 = extraLine2Rows
+      .map(r => ({ value: sanitizeVoiceStampInput(r.value, false), qty: parseInt(r.qty, 10) || 0 }))
+      .filter(r => r.value && r.qty > 0);
+
+    if (activeExtraL1.length > 0 && l1PrimaryQty <= 0) {
+      return {
+        batches: [],
+        error: `Tổng số lượng các dòng thêm đang vượt quá ${totalTarget} thùng (Dòng 1 #1 còn 0 thùng). Vui lòng kiểm tra lại số lượng.`,
+      };
+    }
+    if (activeExtraL2.length > 0 && l2PrimaryQty <= 0) {
+      return {
+        batches: [],
+        error: `Tổng số lượng các dòng thêm đang vượt quá ${totalTarget} thùng (Dòng 2 #1 còn 0 thùng). Vui lòng kiểm tra lại số lượng.`,
+      };
+    }
+
+    const allL1 = [{ value: cleanL1, qty: activeExtraL1.length > 0 ? l1PrimaryQty : totalTarget }, ...activeExtraL1];
+    const allL2 = [{ value: cleanL2, qty: activeExtraL2.length > 0 ? l2PrimaryQty : totalTarget }, ...activeExtraL2];
+
+    if (!allL1[0].value && !allL2[0].value) {
+      return { batches: [], error: 'Vui lòng đọc hoặc chọn ít nhất 1 dòng số đóng dấu.' };
+    }
+
+    if (allL1.length === 1 && allL2.length === 1) {
+      return {
+        batches: [{ line1: allL1[0].value, line2: allL2[0].value, count: totalTarget }],
+      };
+    }
+    if (allL1.length > 1 && allL2.length === 1) {
+      return {
+        batches: allL1.map(r => ({ line1: r.value, line2: allL2[0].value, count: r.qty })),
+      };
+    }
+    if (allL1.length === 1 && allL2.length > 1) {
+      return {
+        batches: allL2.map(r => ({ line1: allL1[0].value, line2: r.value, count: r.qty })),
+      };
+    }
+
+    const maxLen = Math.max(allL1.length, allL2.length);
+    const paired: Array<{ line1: string; line2: string; count: number }> = [];
+    for (let k = 0; k < maxLen; k++) {
+      const r1 = allL1[k] || allL1[0];
+      const r2 = allL2[k] || allL2[0];
+      const c = (allL2[k]?.qty ?? allL1[k]?.qty) || 1;
+      paired.push({ line1: r1.value, line2: r2.value, count: c });
+    }
+    return { batches: paired };
+  };
+
+  const sanitizeVoiceStampInput = (raw: string, allowDash: boolean): string => {
+    if (!raw) return '';
+    let s = raw.toLowerCase();
+    const replacements: Array<[RegExp, string]> = [
+      [/\b(gạch\s*ngang|gạch|trừ)\b/g, ''],
+      [/\b(không|ko|linh)\b/g, '0'],
+      [/\b(một|mốt)\b/g, '1'],
+      [/\b(hai)\b/g, '2'],
+      [/\b(ba)\b/g, '3'],
+      [/\b(bốn|tư)\b/g, '4'],
+      [/\b(năm|lăm)\b/g, '5'],
+      [/\b(sáu)\b/g, '6'],
+      [/\b(bảy|bẩy)\b/g, '7'],
+      [/\b(tám)\b/g, '8'],
+      [/\b(chín)\b/g, '9'],
+    ];
+    for (const [re, val] of replacements) {
+      s = s.replace(re, val);
+    }
+    const digits = s.replace(/[^0-9]/g, '');
+    if (allowDash && digits.length > 12) {
+      return `${digits.slice(0, 12)}-${digits.slice(12)}`;
+    }
+    return digits;
+  };
 
   // Clone Existing Box Modal
   const [cloneModalVisible, setCloneModalVisible] = useState(false);
@@ -338,8 +966,157 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     ]).start(() => setSuccessBanner(null));
   }
 
+  // ── Chụp nhanh 1-3 tấm liên tiếp không popup (Chế độ Quét Nhanh Kho Đông) ──
+  async function handleQuickStampCapture() {
+    if (!activePallet) {
+      Alert.alert(
+        'Chưa có Pallet',
+        'Vui lòng nhập Số Thứ Tự (STT) Pallet trước khi chụp nhanh!',
+        [
+          { text: 'Huỷ', style: 'cancel' },
+          { text: 'Nhập STT Pallet', onPress: () => openNewPalletModal() }
+        ]
+      );
+      return;
+    }
+    if (!cameraEnabled) {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      setCameraEnabled(true);
+      return;
+    }
+    if (quickShots.length >= 3) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      triggerSuccessBanner('Đã đủ 3 ảnh — bấm nút [Xong] bên dưới để gửi AI & sang Pallet mới!');
+      return;
+    }
+    if (!cameraRef.current || isQuickCapturing || isScanning) return;
+
+    try {
+      setIsQuickCapturing(true);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+
+      const photo = await cameraRef.current.takePictureAsync({
+        quality: 0.85,
+        skipProcessing: false,
+      });
+      if (!photo?.uri) throw new Error('Không chụp được ảnh');
+
+      let cropUri: string | null = null;
+      try {
+        const imgW = photo.width || 0;
+        const imgH = photo.height || 0;
+        const { width: boxW, height: boxH } = cameraBoxSizeRef.current;
+        if (imgW > 100 && imgH > 100 && boxW > 0 && boxH > 0) {
+          const scale = Math.max(boxW / imgW, boxH / imgH);
+          const visW = boxW / scale;
+          const visH = boxH / scale;
+          const visX = Math.max(0, (imgW - visW) / 2);
+          const visY = Math.max(0, (imgH - visH) / 2);
+          const cropW = Math.min(imgW, Math.round(visW * 0.98));
+          const cropH = Math.min(imgH, Math.round(visH * 0.74));
+          const originX = Math.max(0, Math.min(imgW - cropW, Math.round(visX + (visW - cropW) / 2)));
+          const originY = Math.max(0, Math.min(imgH - cropH, Math.round(visY + (visH - cropH) / 2)));
+
+          const cropped = await ImageManipulator.manipulateAsync(
+            photo.uri,
+            [{ crop: { originX, originY, width: cropW, height: cropH } }],
+            { compress: 0.8, format: ImageManipulator.SaveFormat.JPEG }
+          );
+          cropUri = cropped.uri;
+        }
+      } catch {}
+
+      const shotId = `mqshot_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+      setQuickShots(prev => {
+        const next = [...prev, { id: shotId, photoUri: photo.uri, cropUri }];
+        triggerSuccessBanner(`📸 Đã chụp ảnh ${next.length}/3 cho Pallet ${activePallet.code}`);
+        return next;
+      });
+    } catch (e: any) {
+      Alert.alert('Lỗi chụp nhanh', e?.message || 'Không chụp được ảnh');
+    } finally {
+      setIsQuickCapturing(false);
+    }
+  }
+
+  async function handleQuickFinishPallet() {
+    if (!activePallet || quickShots.length === 0 || isQuickSubmitting) return;
+    try {
+      setIsQuickSubmitting(true);
+      const completedId = activePallet.id;
+      const completedCode = activePallet.code.trim().toUpperCase();
+      const palletTag = activePallet.tag || null;
+      const palletNotes = activePallet.notes || null;
+      const count = Math.max(1, activePallet.target_qty || defaultTargetQty || 30);
+      const weight = 20;
+      const shots = [...quickShots];
+
+      const primary = shots[0];
+      const extras = shots.slice(1).map(s => ({
+        photoUri: s.photoUri,
+        cropPhotoUri: s.cropUri,
+      }));
+
+      // 1. Đưa bộ 1-3 ảnh vào hàng đợi đồng bộ ngầm (offline-first 0ms)
+      await enqueueStampPhotoForBackgroundSync({
+        photoUri: primary.photoUri,
+        cropPhotoUri: primary.cropUri,
+        extraPhotoUris: extras.length > 0 ? extras : undefined,
+        palletStt: completedCode,
+        palletTag,
+        palletNotes,
+        boxCount: count,
+        boxWeight: weight,
+      });
+
+      // 2. Chốt Pallet hiện tại & lưu thông tin sticky
+      await completePallet(completedId);
+      await persistPalletStickyOnUse(completedCode, count, palletTag, palletNotes);
+      setQuickShots([]);
+
+      // 3. Tự động nhảy thẳng sang STT + 1 không cần mở modal
+      const nextStt = getNextSTT(completedCode);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+
+      if (nextStt && nextStt !== completedCode) {
+        const existingNext = await getPalletByCode(nextStt);
+        if (!existingNext) {
+          const nextPallet = await createNewPallet(
+            nextStt,
+            count,
+            'KHO_DONG_LANH',
+            palletTag,
+            palletNotes
+          );
+          setActivePallet(nextPallet);
+          setBoxes([]);
+          triggerSuccessBanner(`🚀 Đã gửi ${shots.length} ảnh ${completedCode} (${count} thùng) → Sang ${nextStt}!`);
+          return;
+        } else if (existingNext.scanned_qty === 0) {
+          const activated = (await activateExistingPallet(existingNext.id)) || existingNext;
+          setActivePallet(activated);
+          setBoxes([]);
+          triggerSuccessBanner(`🚀 Đã gửi ${shots.length} ảnh ${completedCode} → Sang ${nextStt}!`);
+          return;
+        }
+      }
+
+      setActivePallet(null);
+      setBoxes([]);
+      triggerSuccessBanner(`🚀 Đã gửi ${shots.length} ảnh Pallet ${completedCode} (${count} thùng) cho AI!`);
+    } catch (e: any) {
+      Alert.alert('Lỗi gửi nhanh', e?.message || 'Không thể hoàn tất Pallet');
+    } finally {
+      setIsQuickSubmitting(false);
+    }
+  }
+
   // ── Chụp và nhận diện con dấu mực ──────────────────────────
   async function handleCaptureAndRecognize() {
+    if (quickStampMode) {
+      await handleQuickStampCapture();
+      return;
+    }
     if (!activePallet) {
       Alert.alert(
         'Chưa có Pallet',
@@ -745,11 +1522,13 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     }
   }
 
-  // ── Lưu thùng nhập tay ────────────────────────────────────
+  // ── Lưu thùng nhập tay (hỗ trợ 1 hoặc nhiều dòng D1/D2 tự bù trừ số lượng) ──
   async function handleSaveManual() {
     if (!activePallet) return;
-    if (!manualLine1.trim() && !manualLine2.trim()) {
-      Alert.alert('Lỗi', 'Vui lòng nhập ít nhất 1 dòng số đóng dấu');
+    const totalTarget = Math.max(1, parseInt(manualCount, 10) || 1);
+    const { batches, error } = buildStampBatchesFromMultiRows(totalTarget);
+    if (error || batches.length === 0) {
+      Alert.alert('Kiểm tra thông tin', error || 'Vui lòng nhập ít nhất 1 dòng số đóng dấu');
       return;
     }
 
@@ -764,35 +1543,55 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
         setActiveFormat(f);
       } catch {}
 
-      const stampData: ParsedStampData = {
-        stamp_line1: manualLine1.trim(),
-        stamp_line2: manualLine2.trim(),
-        raw_text: `${manualLine1.trim()}\n${manualLine2.trim()}`,
-        detected_lines: [manualLine1.trim(), manualLine2.trim()].filter(Boolean),
-        decoded: decodeStamp(manualLine1.trim(), manualLine2.trim(), currentDict, currentFmt)
-      };
-
       const w = parseFloat(manualWeight) || 20;
-      const count = parseInt(manualCount, 10) || 1;
+      stopManualSpeech();
 
-      if (count > 1) {
-        const res = await addStampBoxesBulkToPallet(activePallet.id, stampData, w, count);
-        setIsManualModal(false);
-        setManualCount('1');
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        triggerSuccessBanner(`✅ Đã tạo & nhân bản ${res.addedCount} thùng vào Pallet ${activePallet.code}!`);
-      } else {
-        const res = await addStampBoxToPallet(activePallet.id, stampData, w);
-        setIsManualModal(false);
-        setManualCount('1');
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        triggerSuccessBanner(`✅ Đã lưu thùng #${res.box.box_index} (${stampData.stamp_line1})`);
+      let totalAdded = 0;
+      for (const b of batches) {
+        const dec = decodeStamp(b.line1, b.line2, currentDict, currentFmt);
+        const stampData: ParsedStampData = {
+          stamp_line1: b.line1,
+          stamp_line2: b.line2,
+          raw_text: `${b.line1}\n${b.line2}`,
+          detected_lines: [b.line1, b.line2].filter(Boolean),
+          decoded: dec,
+        };
+        if (b.line1) {
+          setLastManualLine1(b.line1);
+        }
+        void recordDailyStampHistory(
+          b.line1,
+          b.line2,
+          dec?.product_name_full || dec?.special_12_name || '',
+          dec?.packaging_date ? `ĐG ${dec.packaging_date}` : (dec?.factory_name || '')
+        );
+        if (b.count > 1) {
+          const res = await addStampBoxesBulkToPallet(activePallet.id, stampData, w, b.count);
+          totalAdded += res.addedCount;
+        } else {
+          await addStampBoxToPallet(activePallet.id, stampData, w);
+          totalAdded += 1;
+        }
       }
+
+      setIsManualModal(false);
+      setManualLine1('');
+      setManualLine2('');
+      setExtraLine1Rows([]);
+      setExtraLine2Rows([]);
+      setFocusedRowTarget({ group: 'line1', extraId: null });
+      setManualCount('1');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      triggerSuccessBanner(
+        batches.length > 1
+          ? `✅ Đã lưu ${batches.length} dòng (${totalAdded} thùng) vào Pallet ${activePallet.code}!`
+          : `✅ Đã tạo & nhân bản ${totalAdded} thùng vào Pallet ${activePallet.code}!`
+      );
 
       const palletCode = activePallet.code;
       const palletId = activePallet.id;
       const targetQty = activePallet.target_qty;
-      const newTotalBoxes = boxes.length + count;
+      const newTotalBoxes = boxes.length + totalAdded;
       const isAutoClosed = await triggerAutoCompleteIfFull(palletId, palletCode, newTotalBoxes, targetQty);
       if (!isAutoClosed) {
         await loadActivePallet();
@@ -1136,6 +1935,12 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                     scanned_qty: 0,
                     total_weight: 0
                   });
+                  await persistPalletStickyOnUse(
+                    cleanCode,
+                    parseInt(newTargetQty, 10) || existing.target_qty || defaultTargetQty,
+                    newPalletTag.trim() || existing.tag,
+                    newPalletNotes.trim() || existing.notes
+                  );
                   setBoxes([]);
                   setIsNewPalletModal(false);
                   setNewPalletCode('');
@@ -1155,6 +1960,12 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                     tag: newPalletTag.trim() || existing.tag,
                     notes: newPalletNotes.trim() || existing.notes
                   });
+                  await persistPalletStickyOnUse(
+                    cleanCode,
+                    parseInt(newTargetQty, 10) || existing.target_qty || defaultTargetQty,
+                    newPalletTag.trim() || existing.tag,
+                    newPalletNotes.trim() || existing.notes
+                  );
                   const existingBoxes = await getBoxesByPallet(existing.id);
                   setBoxes(existingBoxes);
                   setIsNewPalletModal(false);
@@ -1176,6 +1987,12 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
             tag: newPalletTag.trim() || existing.tag,
             notes: newPalletNotes.trim() || existing.notes
           });
+          await persistPalletStickyOnUse(
+            cleanCode,
+            parseInt(newTargetQty, 10) || existing.target_qty || defaultTargetQty,
+            newPalletTag.trim() || existing.tag,
+            newPalletNotes.trim() || existing.notes
+          );
           setBoxes([]);
           setIsNewPalletModal(false);
           setNewPalletCode('');
@@ -1194,6 +2011,12 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
         newPalletTag.trim() || null,
         newPalletNotes.trim() || null
       );
+      await persistPalletStickyOnUse(
+        cleanCode,
+        qty,
+        newPalletTag.trim() || null,
+        newPalletNotes.trim() || null
+      );
       setActivePallet(targetPallet);
       setBoxes([]);
       setIsNewPalletModal(false);
@@ -1206,7 +2029,210 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     }
   }
 
-  captureHandlerRef.current = handleCaptureAndRecognize;
+  useEffect(() => {
+    if (stampPureVoiceMode && activePallet) {
+      const rem = Math.max(1, (activePallet.target_qty || defaultTargetQty || 30) - boxes.length);
+      setManualCount(String(rem));
+    }
+  }, [stampPureVoiceMode, activePallet?.id, activePallet?.target_qty, boxes.length, defaultTargetQty]);
+
+  const handleCapturePureProofPhoto = async () => {
+    try {
+      stopManualSpeech();
+      Keyboard.dismiss();
+      const camPerm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!camPerm.granted) {
+        Alert.alert('Thiếu quyền Camera', 'Vui lòng cấp quyền Camera để chụp ảnh đối soát đính kèm vào LOT.');
+        return;
+      }
+      const res = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        quality: 0.72,
+        allowsEditing: false,
+      });
+      if (!res.canceled && res.assets?.[0]?.uri) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setPureProofPhotoUri(res.assets[0].uri);
+      }
+    } catch (err: any) {
+      Alert.alert('Lỗi chụp ảnh', err?.message || 'Không thể mở camera để chụp ảnh đối soát.');
+    }
+  };
+
+  async function handlePureVoiceSaveAndAdvance() {
+    if (!activePallet) {
+      openNewPalletModal();
+      return;
+    }
+    stopManualSpeech();
+    Keyboard.dismiss();
+
+    const totalTarget = Math.max(
+      1,
+      parseInt(manualCount, 10) || (activePallet.target_qty || defaultTargetQty || 30) - boxes.length
+    );
+    const { batches, error } = buildStampBatchesFromMultiRows(totalTarget);
+    if (error || batches.length === 0) {
+      Alert.alert('Kiểm tra số lượng / mã số', error || 'Vui lòng đọc hoặc chọn ít nhất 1 dòng số đóng dấu.');
+      return;
+    }
+
+    try {
+      let currentDict = dictMap;
+      let currentFmt = activeFormat;
+      if (Object.keys(currentDict).length === 0) {
+        try {
+          const [m, f] = await Promise.all([getStampDictionariesMap(), getActiveStampFormat()]);
+          currentDict = m;
+          currentFmt = f;
+          setDictMap(m);
+          setActiveFormat(f);
+        } catch {}
+      }
+
+      const w = parseFloat(manualWeight) || 20;
+      const capturedProofPhotoUri = pureProofPhotoUri;
+      const createdBoxIds: string[] = [];
+      let totalAdded = 0;
+      let firstCleanL1 = '';
+      let firstCleanL2 = '';
+
+      for (const b of batches) {
+        if (!firstCleanL1 && b.line1) firstCleanL1 = b.line1;
+        if (!firstCleanL2 && b.line2) firstCleanL2 = b.line2;
+        const dec = decodeStamp(b.line1, b.line2, currentDict, currentFmt);
+        const stampData: ParsedStampData = {
+          stamp_line1: b.line1,
+          stamp_line2: b.line2,
+          raw_text: `${b.line1}\n${b.line2}`,
+          detected_lines: [b.line1, b.line2].filter(Boolean),
+          decoded: dec,
+          photoUri: capturedProofPhotoUri || undefined,
+        };
+
+        if (b.line1) {
+          setLastManualLine1(b.line1);
+        }
+        void recordDailyStampHistory(
+          b.line1,
+          b.line2,
+          dec?.product_name_full || dec?.special_12_name || '',
+          dec?.packaging_date ? `ĐG ${dec.packaging_date}` : (dec?.factory_name || '')
+        );
+        if (b.line2.length === 16) {
+          setHistoricalStampCorpus(prev => ({
+            line1List: b.line1
+              ? [{ line1: b.line1, productTitle: dec?.product_name_full || undefined }, ...prev.line1List.filter(x => x.line1 !== b.line1)]
+              : prev.line1List,
+            line2List: Array.from(new Set([b.line2, ...prev.line2List])),
+          }));
+        }
+
+        if (b.count > 1) {
+          const res = await addStampBoxesBulkToPallet(activePallet.id, stampData, w, b.count);
+          createdBoxIds.push(...res.newBoxes.map(bx => bx.id));
+          totalAdded += res.addedCount;
+        } else {
+          const res = await addStampBoxToPallet(activePallet.id, stampData, w);
+          createdBoxIds.push(res.box.id);
+          totalAdded += 1;
+        }
+      }
+
+      const completedId = activePallet.id;
+      const completedCode = activePallet.code.trim().toUpperCase();
+      const targetQtyVal = activePallet.target_qty || defaultTargetQty || 30;
+      const palletTag = activePallet.tag || null;
+      const palletNotes = activePallet.notes || null;
+      const newTotal = boxes.length + totalAdded;
+
+      // Nếu có chụp ảnh đối soát: đẩy lên Google Drive CON_DAU hoàn toàn trong nền (0ms delay), offline vẫn giữ file local để tự đẩy khi sync LOT
+      if (capturedProofPhotoUri && createdBoxIds.length > 0) {
+        uploadMobileStampImageToGoogleDrive(capturedProofPhotoUri, completedCode)
+          .then(async upRes => {
+            const remoteUrl = upRes.viewUrl || upRes.imageUrl || null;
+            if (upRes.success && (upRes.fileId || remoteUrl)) {
+              const db = await getDb();
+              for (const bxId of createdBoxIds) {
+                await db.runAsync(
+                  `UPDATE boxes SET drive_file_id = ?, drive_view_url = ?, stamp_image_url = ? WHERE id = ?`,
+                  [upRes.fileId || null, remoteUrl, remoteUrl, bxId]
+                );
+              }
+            }
+          })
+          .catch(e => console.warn('[PureVoiceProof] Tải ảnh đối soát ngầm:', e));
+      }
+
+      // Giữ lại luôn dãy số Dòng 1 & Dòng 2 của lần quét trước để bấm lưu Pallet kế tiếp siêu tốc, xóa ảnh đối soát cũ
+      setManualLine1(pinPureLine1 ? firstCleanL1 : '');
+      setManualLine2(firstCleanL2);
+      setPureProofPhotoUri(null);
+      setExtraLine1Rows([]);
+      setExtraLine2Rows([]);
+      setFocusedRowTarget({ group: 'line1', extraId: null });
+      setActiveSuggestInputKey(null);
+
+      if (autoCompleteOnFull && newTotal >= targetQtyVal) {
+        await completePallet(completedId);
+        await persistPalletStickyOnUse(completedCode, targetQtyVal, palletTag, palletNotes);
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+
+        const nextStt = getNextSTT(completedCode);
+        if (nextStt && nextStt !== completedCode) {
+          const existingNext = await getPalletByCode(nextStt);
+          if (!existingNext) {
+            const nextPallet = await createNewPallet(
+              nextStt,
+              targetQtyVal,
+              'KHO_DONG_LANH',
+              palletTag,
+              palletNotes
+            );
+            setActivePallet(nextPallet);
+            setBoxes([]);
+            setManualCount(String(targetQtyVal));
+            triggerSuccessBanner(`🎉 Đã chốt ${completedCode} (${newTotal} thùng) → Sang ${nextStt}!`);
+            return;
+          } else if (existingNext.scanned_qty === 0) {
+            const activated = (await activateExistingPallet(existingNext.id)) || existingNext;
+            setActivePallet(activated);
+            setBoxes([]);
+            setManualCount(String(activated.target_qty || targetQtyVal));
+            triggerSuccessBanner(`🎉 Đã chốt ${completedCode} (${newTotal} thùng) → Sang ${nextStt}!`);
+            return;
+          }
+        }
+
+        setActivePallet(null);
+        setBoxes([]);
+        triggerSuccessBanner(`🎉 Đã chốt hoàn thành Pallet ${completedCode} (${newTotal} thùng)!`);
+      } else {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        await loadActivePallet();
+        const remaining = Math.max(1, targetQtyVal - newTotal);
+        setManualCount(String(remaining));
+        triggerSuccessBanner(`✅ Đã lưu +${totalAdded} thùng vào ${completedCode} (${newTotal}/${targetQtyVal})`);
+      }
+    } catch (err: any) {
+      Alert.alert('Lỗi lưu thùng', err?.message || 'Không thể lưu thùng');
+    }
+  }
+
+  captureHandlerRef.current = stampPureVoiceMode
+    ? () => {
+        if (!activePallet) {
+          openNewPalletModal();
+          return;
+        }
+        if (activeVoiceFieldRef.current) {
+          stopManualSpeech();
+          return;
+        }
+        const l1Len = sanitizeVoiceStampInput(manualLine1, true).replace(/[^0-9]/g, '').length;
+        handleToggleManualVoice(l1Len >= 12 ? 'line2' : 'line1');
+      }
+    : handleCaptureAndRecognize;
 
   async function handleDeleteBox(box: BoxLabel) {
     Alert.alert(
@@ -1234,6 +2260,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
         const palletNotes = activePallet?.notes || null;
         const flushRes = await flushPalletAiQueueBatches(palletId, palletCode, palletTag, palletNotes);
         await completePallet(palletId);
+        await persistPalletStickyOnUse(palletCode, targetQty, palletTag, palletNotes);
         setActivePallet(null);
         setBoxes([]);
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -1276,6 +2303,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
             const palletNotes = activePallet.notes || null;
             const flushRes = await flushPalletAiQueueBatches(palletId, palletCode, palletTag, palletNotes);
             await completePallet(palletId);
+            await persistPalletStickyOnUse(palletCode, activePallet.target_qty || defaultTargetQty, palletTag, palletNotes);
             setActivePallet(null);
             setBoxes([]);
             Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -1283,7 +2311,11 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
               'Đã chốt Pallet',
               flushRes.aiBoxCount > 0
                 ? `Pallet ${palletCode} đã hoàn thành và gửi ${flushRes.aiBoxCount} thùng ảnh con dấu lên Server giải mã!`
-                : `Pallet ${palletCode} đã hoàn thành!`
+                : `Pallet ${palletCode} đã hoàn thành!`,
+              [
+                { text: 'Nhập STT Pallet Mới', onPress: () => openNewPalletModal(null) },
+                { text: 'Đóng', style: 'cancel' }
+              ]
             );
           }
         }
@@ -1291,26 +2323,28 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     );
   }
 
-  if (!permission) {
-    return (
-      <View style={styles.centerContainer}>
-        <ActivityIndicator size="large" color="#38bdf8" />
-        <Text style={styles.permissionText}>Đang yêu cầu quyền camera...</Text>
-      </View>
-    );
-  }
+  if (!stampPureVoiceMode) {
+    if (!permission) {
+      return (
+        <View style={styles.centerContainer}>
+          <ActivityIndicator size="large" color="#38bdf8" />
+          <Text style={styles.permissionText}>Đang yêu cầu quyền camera...</Text>
+        </View>
+      );
+    }
 
-  if (!permission.granted) {
-    return (
-      <View style={styles.centerContainer}>
-        <Ionicons name="camera-outline" size={64} color="#94a3b8" />
-        <Text style={styles.permissionTitle}>Cần quyền truy cập Camera</Text>
-        <Text style={styles.permissionText}>App cần sử dụng máy ảnh để quét dãy số dấu mực trên thùng.</Text>
-        <TouchableOpacity style={styles.primaryBtn} onPress={requestPermission}>
-          <Text style={styles.primaryBtnText}>Cấp Quyền Camera</Text>
-        </TouchableOpacity>
-      </View>
-    );
+    if (!permission.granted) {
+      return (
+        <View style={styles.centerContainer}>
+          <Ionicons name="camera-outline" size={64} color="#94a3b8" />
+          <Text style={styles.permissionTitle}>Cần quyền truy cập Camera</Text>
+          <Text style={styles.permissionText}>App cần sử dụng máy ảnh để quét dãy số dấu mực trên thùng.</Text>
+          <TouchableOpacity style={styles.primaryBtn} onPress={requestPermission}>
+            <Text style={styles.primaryBtnText}>Cấp Quyền Camera</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
   }
 
   const isPalletFull = activePallet && boxes.length >= activePallet.target_qty;
@@ -1396,14 +2430,1465 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
               />
             </View>
           </View>
-        ) : (
-          <View style={styles.noPalletTipBar}>
-            <Ionicons name="information-circle-outline" size={16} color={isDark ? "#38bdf8" : "#059669"} />
-            <Text style={styles.noPalletTipText}>Bạn chưa chọn Pallet. Hãy bấm chọn Pallet để bắt đầu.</Text>
-          </View>
-        )}
+        ) : null}
       </View>
 
+      {stampPureVoiceMode ? (
+        /* ══════════════════════════════════════════════════════════════════════
+           CHẾ ĐỘ ĐÓNG DẤU THUẦN ĐỌC MÃ SỐ (TIẾT KIỆM PIN · SIÊU TỐC KHO ĐÔNG)
+           ══════════════════════════════════════════════════════════════════════ */
+        <View style={{ flex: 1 }}>
+
+          {successBanner && (
+            <View
+              style={{
+                marginHorizontal: 12,
+                marginTop: 8,
+                paddingVertical: 7,
+                paddingHorizontal: 12,
+                borderRadius: 10,
+                backgroundColor: isDark ? '#065f46' : '#d1fae5',
+                borderWidth: 1,
+                borderColor: '#10b981',
+              }}
+            >
+              <Text style={{ fontSize: 11.5, fontWeight: '800', color: isDark ? '#ecfdf5' : '#065f46', textAlign: 'center' }}>
+                {successBanner}
+              </Text>
+            </View>
+          )}
+
+          {!activePallet ? (
+            <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 12 }}>
+              <View
+                style={{
+                  width: 64,
+                  height: 64,
+                  borderRadius: 20,
+                  backgroundColor: isDark ? 'rgba(245, 158, 11, 0.14)' : '#fef3c7',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderWidth: 1,
+                  borderColor: '#f59e0b',
+                }}
+              >
+                <Ionicons name="mic" size={32} color="#f59e0b" />
+              </View>
+              <Text style={{ fontSize: 16, fontWeight: '900', color: isDark ? '#f8fafc' : '#0f172a' }}>
+                Chưa chọn Pallet để đọc mã số
+              </Text>
+              <Text style={{ fontSize: 12, color: isDark ? '#94a3b8' : '#64748b', textAlign: 'center', maxWidth: 280 }}>
+                Chọn hoặc nhập STT Pallet đầu tiên. Sau khi chốt đủ thùng, hệ thống sẽ tự động nhảy sang STT + 1 liên tục.
+              </Text>
+              <TouchableOpacity
+                onPress={() => openNewPalletModal()}
+                activeOpacity={0.85}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  paddingHorizontal: 22,
+                  paddingVertical: 13,
+                  borderRadius: 14,
+                  backgroundColor: '#059669',
+                }}
+              >
+                <Ionicons name="add-circle" size={20} color="#ffffff" />
+                <Text style={{ color: '#ffffff', fontSize: 14, fontWeight: '900' }}>
+                  Chọn / Nhập STT Pallet Ngay
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={{ padding: 12, paddingBottom: 28, gap: 10 }}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              {/* KHỐI NHẬP & MIC SIÊU TỐC DÒNG 1 + DÒNG 2 (HỖ TRỢ NHIỀU DÒNG TỰ BÙ TRỪ SL) */}
+              {(() => {
+                const cleanL1 = sanitizeVoiceStampInput(manualLine1, true);
+                const cleanL2 = sanitizeVoiceStampInput(manualLine2, false);
+                const l1Digits = cleanL1.replace(/[^0-9]/g, '').length;
+                const l2Digits = cleanL2.length;
+                const dec = decodeStamp(cleanL1, cleanL2, dictMap, activeFormat);
+                const l1Corpus = [
+                  ...dailyStampHistory.map(h => ({ line1: h.line1, productTitle: h.productTitle })),
+                  ...historicalStampCorpus.line1List,
+                ];
+                const l2Corpus = [
+                  ...dailyStampHistory.map(h => h.line2),
+                  ...historicalStampCorpus.line2List,
+                ];
+                const l1Sugs = suggestLine1Fixes(cleanL1, dictMap, l1Corpus);
+                const l2Sugs = suggestLine2Fixes(cleanL2, dictMap, l2Corpus);
+                const l2Errors = cleanL2.length >= 13 ? diagnoseLine2Errors(cleanL2, dictMap) : [];
+                const countNum = Math.max(1, parseInt(manualCount, 10) || activePallet.target_qty || defaultTargetQty || 30);
+                const sumExtraL1 = extraLine1Rows.reduce((acc, r) => acc + (parseInt(r.qty, 10) || 0), 0);
+                const sumExtraL2 = extraLine2Rows.reduce((acc, r) => acc + (parseInt(r.qty, 10) || 0), 0);
+                const l1PrimaryQty = Math.max(0, countNum - sumExtraL1);
+                const l2PrimaryQty = Math.max(0, countNum - sumExtraL2);
+                const hasMultiL1 = extraLine1Rows.length > 0;
+                const hasMultiL2 = extraLine2Rows.length > 0;
+                const willCompletePallet = autoCompleteOnFull && boxes.length + countNum >= activePallet.target_qty;
+                const nextSttPreview = getNextSTT(activePallet.code);
+
+                const renderRecentLine1Dropdown = (
+                  inputKey: string,
+                  currentRaw: string,
+                  onPick: (val: string) => void
+                ) => {
+                  if (activeSuggestInputKey !== inputKey && activeVoiceField !== inputKey) return null;
+                  const cleanCur = sanitizeVoiceStampInput(currentRaw, true);
+                  const curDigits = cleanCur.replace(/[^0-9]/g, '');
+                  const seen = new Set<string>();
+                  const items: Array<{ line1: string; productTitle: string; tag?: string }> = [];
+
+                  const pushItem = (rawCode: string, rawTitle?: string, tag?: string) => {
+                    if (items.length >= 10) return;
+                    const norm = sanitizeVoiceStampInput(rawCode, true);
+                    const digits = norm.replace(/[^0-9]/g, '');
+                    if (digits.length < 10 || seen.has(norm)) return;
+                    if (norm === cleanCur) return;
+                    if (curDigits.length > 0 && curDigits.length < 12 && !digits.includes(curDigits)) return;
+                    seen.add(norm);
+                    let title = (rawTitle || '').trim();
+                    if (!title) {
+                      const d = decodeStamp(norm, '', dictMap, activeFormat);
+                      title = d?.product_name_full || d?.special_12_name || '';
+                    }
+                    items.push({ line1: norm, productTitle: title, tag });
+                  };
+
+                  // 1. Ưu tiên cao nhất: vừa quét gần nhất (hôm nay + lịch sử + LOT đã tải về)
+                  for (const item of l1Corpus) {
+                    pushItem(item.line1, item.productTitle);
+                    if (items.length >= 10) break;
+                  }
+
+                  // 2. Nếu chưa đủ 10 mẫu: bổ sung từ bảng mã Ngoại lệ 12 số đã tải về
+                  if (items.length < 10 && dictMap['special_12']) {
+                    for (const [spCode, spName] of Object.entries(dictMap['special_12'])) {
+                      const cleanSp = spCode.replace(/[^0-9]/g, '');
+                      if (cleanSp.length >= 12) {
+                        pushItem(`${cleanSp.slice(0, 12)}-0`, spName, 'Quy tắc');
+                      }
+                      if (items.length >= 10) break;
+                    }
+                  }
+
+                  if (items.length === 0) return null;
+                  return (
+                    <View
+                      style={{
+                        marginTop: 6,
+                        padding: 8,
+                        borderRadius: 10,
+                        backgroundColor: isDark ? '#111827' : '#fffbeb',
+                        borderWidth: 1,
+                        borderColor: isDark ? 'rgba(245, 158, 11, 0.45)' : '#fcd34d',
+                        gap: 6,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <Text style={{ fontSize: 10.5, fontWeight: '800', color: isDark ? '#fbbf24' : '#92400e' }}>
+                          🕒 Dòng 1 gần nhất ({items.length}/10 — chạm để điền):
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => setActiveSuggestInputKey(null)}
+                          style={{ paddingHorizontal: 6, paddingVertical: 1 }}
+                        >
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: '#94a3b8' }}>Ẩn ✕</Text>
+                        </TouchableOpacity>
+                      </View>
+                      <ScrollView
+                        style={{ maxHeight: 210 }}
+                        nestedScrollEnabled
+                        keyboardShouldPersistTaps="handled"
+                        showsVerticalScrollIndicator={false}
+                      >
+                        <View style={{ gap: 4 }}>
+                          {items.map(it => (
+                            <TouchableOpacity
+                              key={it.line1}
+                              onPress={() => {
+                                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                onPick(it.line1);
+                                setActiveSuggestInputKey(null);
+                              }}
+                              style={{
+                                width: '100%',
+                                paddingHorizontal: 9,
+                                paddingVertical: 5.5,
+                                borderRadius: 8,
+                                backgroundColor: isDark ? '#1e293b' : '#ffffff',
+                                borderWidth: 1,
+                                borderColor: isDark ? '#334155' : '#fde68a',
+                              }}
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                                <Text style={{ fontSize: 12, fontWeight: '900', color: isDark ? '#fbbf24' : '#b45309' }}>
+                                  {it.line1}
+                                </Text>
+                                {it.tag && (
+                                  <Text
+                                    style={{
+                                      fontSize: 8.5,
+                                      fontWeight: '800',
+                                      color: isDark ? '#94a3b8' : '#64748b',
+                                      backgroundColor: isDark ? '#0f172a' : '#f1f5f9',
+                                      paddingHorizontal: 5,
+                                      paddingVertical: 1,
+                                      borderRadius: 4,
+                                    }}
+                                  >
+                                    {it.tag}
+                                  </Text>
+                                )}
+                              </View>
+                              {!!it.productTitle && (
+                                <Text style={{ fontSize: 10.5, fontWeight: '600', color: isDark ? '#e2e8f0' : '#334155', marginTop: 1.5, lineHeight: 14 }}>
+                                  {it.productTitle}
+                                </Text>
+                              )}
+                            </TouchableOpacity>
+                          ))}
+                        </View>
+                      </ScrollView>
+                    </View>
+                  );
+                };
+
+                const renderRecentLine2Dropdown = (
+                  inputKey: string,
+                  currentRaw: string,
+                  onPick: (val: string) => void
+                ) => {
+                  if (activeSuggestInputKey !== inputKey && activeVoiceField !== inputKey) return null;
+                  const cleanCur = sanitizeVoiceStampInput(currentRaw, false);
+                  const seen = new Set<string>();
+                  const items: string[] = [];
+                  for (const rawL2 of l2Corpus) {
+                    const code = (rawL2 || '').replace(/[^0-9]/g, '');
+                    if (code.length !== 16 || seen.has(code)) continue;
+                    if (code === cleanCur) continue;
+                    if (cleanCur.length > 0 && cleanCur.length < 15 && !code.includes(cleanCur)) {
+                      continue;
+                    }
+                    seen.add(code);
+                    items.push(code);
+                    if (items.length >= 10) break;
+                  }
+                  if (items.length === 0) return null;
+                  return (
+                    <View
+                      style={{
+                        marginTop: 6,
+                        padding: 8,
+                        borderRadius: 10,
+                        backgroundColor: isDark ? '#0b1726' : '#ecfdf5',
+                        borderWidth: 1,
+                        borderColor: isDark ? 'rgba(16, 185, 129, 0.45)' : '#6ee7b7',
+                        gap: 6,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <Text style={{ fontSize: 10.5, fontWeight: '800', color: isDark ? '#34d399' : '#047857' }}>
+                          🕒 Dòng 2 gần nhất ({items.length}/10 — chạm để điền):
+                        </Text>
+                        <TouchableOpacity
+                          onPress={() => setActiveSuggestInputKey(null)}
+                          style={{ paddingHorizontal: 6, paddingVertical: 1 }}
+                        >
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: '#94a3b8' }}>Ẩn ✕</Text>
+                        </TouchableOpacity>
+                      </View>
+                      <ScrollView
+                        style={{ maxHeight: 240 }}
+                        nestedScrollEnabled
+                        keyboardShouldPersistTaps="handled"
+                        showsVerticalScrollIndicator={false}
+                      >
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
+                          {items.map(code => {
+                            const pDay = code.slice(1, 3);
+                            const pMonth = code.slice(3, 5);
+                            const rDay = code.slice(5, 7);
+                            const rMonth = code.slice(7, 9);
+                            const rYear = code.slice(9, 11);
+                            const provName = dictMap['province']?.[code.slice(14, 16)] || '';
+                            const shortInfo = `ĐG ${pDay}/${pMonth} · NL ${rDay}/${rMonth}/${rYear}${provName ? ` · ${provName}` : ''}`;
+                            return (
+                              <TouchableOpacity
+                                key={code}
+                                onPress={() => {
+                                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                  onPick(code);
+                                  setActiveSuggestInputKey(null);
+                                }}
+                                style={{
+                                  width: '48.6%',
+                                  paddingHorizontal: 8,
+                                  paddingVertical: 6,
+                                  borderRadius: 8,
+                                  backgroundColor: isDark ? '#1e293b' : '#ffffff',
+                                  borderWidth: 1,
+                                  borderColor: isDark ? '#334155' : '#a7f3d0',
+                                }}
+                              >
+                                <Text style={{ fontSize: 11, fontWeight: '900', color: isDark ? '#34d399' : '#047857' }} numberOfLines={1}>
+                                  {code}
+                                </Text>
+                                <Text style={{ fontSize: 9.5, color: isDark ? '#cbd5e1' : '#475569', marginTop: 2 }}>
+                                  {shortInfo}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+                      </ScrollView>
+                    </View>
+                  );
+                };
+
+                return (
+                  <>
+                    <View
+                      style={{
+                        padding: 12,
+                        borderRadius: 16,
+                        backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                        borderWidth: 1,
+                        borderColor: isDark ? '#1e293b' : '#e2e8f0',
+                        gap: 12,
+                      }}
+                    >
+                      {/* DÒNG 1 (HỖ TRỢ NHIỀU DÒNG SẢN PHẨM + CỘT SỐ LƯỢNG TỰ TRỪ) */}
+                      <View>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, flexWrap: 'wrap', gap: 4 }}>
+                          <Text style={{ fontSize: 11.5, fontWeight: '900', color: isDark ? '#fbbf24' : '#b45309' }}>
+                            DÒNG 1 (MÃ SP){hasMultiL1 ? ` · ${extraLine1Rows.length + 1} DÒNG` : ':'}
+                          </Text>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                            <TouchableOpacity
+                              onPress={handleAddExtraLine1Row}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 3,
+                                paddingHorizontal: 7,
+                                paddingVertical: 3,
+                                borderRadius: 6,
+                                backgroundColor: isDark ? 'rgba(245, 158, 11, 0.2)' : '#fef3c7',
+                                borderWidth: 1,
+                                borderColor: '#f59e0b',
+                              }}
+                            >
+                              <Ionicons name="add-circle" size={12} color={isDark ? '#fbbf24' : '#b45309'} />
+                              <Text style={{ fontSize: 10, fontWeight: '900', color: isDark ? '#fbbf24' : '#b45309' }}>
+                                Thêm dòng
+                              </Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                              onPress={() => {
+                                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                setPinPureLine1(p => !p);
+                              }}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 3,
+                                paddingHorizontal: 7,
+                                paddingVertical: 2.5,
+                                borderRadius: 6,
+                                backgroundColor: pinPureLine1
+                                  ? (isDark ? 'rgba(16, 185, 129, 0.2)' : '#d1fae5')
+                                  : (isDark ? '#1e293b' : '#f1f5f9'),
+                                borderWidth: 1,
+                                borderColor: pinPureLine1 ? '#10b981' : (isDark ? '#334155' : '#cbd5e1'),
+                              }}
+                            >
+                              <Ionicons
+                                name={pinPureLine1 ? 'pricetag' : 'pricetag-outline'}
+                                size={11}
+                                color={pinPureLine1 ? '#10b981' : '#94a3b8'}
+                              />
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: '800',
+                                  color: pinPureLine1 ? (isDark ? '#34d399' : '#047857') : '#94a3b8',
+                                }}
+                              >
+                                {pinPureLine1 ? 'Đã ghim SP' : 'Ghim SP'}
+                              </Text>
+                            </TouchableOpacity>
+
+                            {!!lastManualLine1 && lastManualLine1 !== cleanL1 && (
+                              <TouchableOpacity
+                                onPress={() => setManualLine1(lastManualLine1)}
+                                style={{
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 2.5,
+                                  borderRadius: 6,
+                                  backgroundColor: isDark ? 'rgba(245, 158, 11, 0.2)' : '#fef3c7',
+                                  borderWidth: 1,
+                                  borderColor: '#f59e0b',
+                                }}
+                              >
+                                <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#fbbf24' : '#b45309' }}>
+                                  ⚡ Lặp D1
+                                </Text>
+                              </TouchableOpacity>
+                            )}
+
+                            {!hasMultiL1 && (
+                              <Text style={{ fontSize: 11, fontWeight: '900', color: l1Digits >= 12 ? '#10b981' : '#94a3b8' }}>
+                                {l1Digits} số
+                              </Text>
+                            )}
+                          </View>
+                        </View>
+
+                        {hasMultiL1 && (
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                            <Text style={{ flex: 1, fontSize: 10, fontWeight: '800', color: isDark ? '#94a3b8' : '#64748b' }}>
+                              Hàng #1 (tự trừ từ {countNum} thùng)
+                            </Text>
+                            <Text style={{ width: 52, textAlign: 'center', fontSize: 10, fontWeight: '900', color: '#f59e0b' }}>
+                              SL
+                            </Text>
+                            <View style={{ width: 44 }} />
+                          </View>
+                        )}
+
+                        {/* DÒNG 1 - HÀNG #1 (GỐC — THẲNG CỘT TUYỆT ĐỐI 44px) */}
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <View style={{ flex: 1, position: 'relative', justifyContent: 'center' }}>
+                            <TextInput
+                              ref={manualLine1InputRef}
+                              style={[
+                                styles.textInput,
+                                {
+                                  marginBottom: 0,
+                                  height: 44,
+                                  paddingVertical: 0,
+                                  paddingHorizontal: 11,
+                                  paddingRight: 30,
+                                  fontSize: hasMultiL1 ? 15 : 16.5,
+                                  fontWeight: '900',
+                                  color: isDark ? '#fbbf24' : '#b45309',
+                                  borderColor: l1Digits >= 12 ? '#10b981' : (isDark ? '#334155' : '#cbd5e1'),
+                                },
+                              ]}
+                              value={manualLine1}
+                              onPressIn={() => {
+                                setFocusedRowTarget({ group: 'line1', extraId: null });
+                                setActiveSuggestInputKey('line1');
+                              }}
+                              onFocus={() => {
+                                setFocusedRowTarget({ group: 'line1', extraId: null });
+                                setActiveSuggestInputKey('line1');
+                              }}
+                              onChangeText={setManualLine1}
+                              onEndEditing={() => setManualLine1(sanitizeVoiceStampInput(manualLine1, true))}
+                              placeholder="Đọc 1 lèo 13 số (tự chèn -)"
+                              placeholderTextColor="#64748b"
+                              keyboardType="default"
+                              autoCorrect={false}
+                              autoCapitalize="none"
+                              returnKeyType="next"
+                            />
+                            {!!manualLine1 && (
+                              <TouchableOpacity
+                                onPress={() => setManualLine1('')}
+                                style={{ position: 'absolute', right: 6, padding: 4 }}
+                              >
+                                <Ionicons name="close-circle" size={18} color="#94a3b8" />
+                              </TouchableOpacity>
+                            )}
+                          </View>
+
+                          {hasMultiL1 && (
+                            <TextInput
+                              value={String(l1PrimaryQty)}
+                              onChangeText={t => handlePrimaryQtyManualEdit('line1', t, countNum)}
+                              keyboardType="number-pad"
+                              placeholder="SL"
+                              placeholderTextColor="#64748b"
+                              style={{
+                                width: 52,
+                                height: 44,
+                                borderRadius: 10,
+                                borderWidth: 1.5,
+                                borderColor: l1PrimaryQty > 0 ? '#f59e0b' : '#ef4444',
+                                backgroundColor: isDark ? 'rgba(245, 158, 11, 0.14)' : '#fffbeb',
+                                color: isDark ? '#fbbf24' : '#b45309',
+                                fontSize: 15.5,
+                                fontWeight: '900',
+                                textAlign: 'center',
+                              }}
+                            />
+                          )}
+
+                          <TouchableOpacity
+                            onPress={() => handleToggleManualVoice('line1')}
+                            activeOpacity={0.8}
+                            style={{
+                              width: 44,
+                              height: 44,
+                              borderRadius: 11,
+                              backgroundColor: activeVoiceField === 'line1' ? '#dc2626' : '#0284c7',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            <Ionicons name={activeVoiceField === 'line1' ? 'stop' : 'mic'} size={20} color="#ffffff" />
+                          </TouchableOpacity>
+                        </View>
+
+                        {activeVoiceField === 'line1' && (
+                          <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#f87171', marginTop: 4 }}>
+                            🎙️ Đang nghe Dòng 1 #1... (đọc liền các chữ số)
+                          </Text>
+                        )}
+                        {!!cleanL1 && cleanL1 !== manualLine1 && (
+                          <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#fbbf24', marginTop: 3 }}>
+                            → Chuẩn hóa: {cleanL1}
+                          </Text>
+                        )}
+                        {l1Sugs.length === 0 && renderRecentLine1Dropdown('line1', manualLine1, setManualLine1)}
+
+                        {l1Sugs.length > 0 && (
+                          <View
+                            style={{
+                              marginTop: 6,
+                              padding: 8,
+                              borderRadius: 10,
+                              backgroundColor: isDark ? 'rgba(136, 19, 55, 0.28)' : '#fff1f2',
+                              borderWidth: 1,
+                              borderColor: '#f43f5e',
+                              gap: 5,
+                            }}
+                          >
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#fda4af' : '#be123c' }}>
+                              ✨ Gợi ý sửa thiếu/sai số Dòng 1 (chạm để điền):
+                            </Text>
+                            {l1Sugs.map(sug => (
+                              <TouchableOpacity
+                                key={sug.value}
+                                onPress={() => {
+                                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                  setManualLine1(sug.value);
+                                }}
+                                style={{
+                                  paddingHorizontal: 9,
+                                  paddingVertical: 6,
+                                  borderRadius: 8,
+                                  backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                                  borderWidth: 1,
+                                  borderColor: isDark ? '#334155' : '#fecdd3',
+                                }}
+                              >
+                                <Text style={{ fontSize: 13, fontWeight: '900', letterSpacing: 0.4 }}>
+                                  {sug.segments.map((seg, sIdx) => (
+                                    <Text
+                                      key={sIdx}
+                                      style={
+                                        seg.highlight
+                                          ? { color: '#ef4444', backgroundColor: isDark ? 'rgba(239,68,68,0.24)' : '#fee2e2', fontWeight: '900' }
+                                          : { color: isDark ? '#fbbf24' : '#b45309' }
+                                      }
+                                    >
+                                      {seg.text}
+                                    </Text>
+                                  ))}
+                                </Text>
+                                <Text style={{ fontSize: 10, color: isDark ? '#94a3b8' : '#475569', marginTop: 1 }} numberOfLines={1}>
+                                  {sug.summary}
+                                </Text>
+                              </TouchableOpacity>
+                            ))}
+                          </View>
+                        )}
+
+                        {/* CÁC DÒNG 1 PHỤ (#2, #3...) KHI BẤM [+ THÊM DÒNG] */}
+                        {extraLine1Rows.map((row, rIdx) => {
+                          const voiceKey = `line1_extra:${row.id}`;
+                          const rowClean = sanitizeVoiceStampInput(row.value, true);
+                          const rowDigits = rowClean.replace(/[^0-9]/g, '').length;
+                          const rowSugs = suggestLine1Fixes(rowClean, dictMap, l1Corpus);
+                          const rowDec = decodeStamp(rowClean, cleanL2, dictMap, activeFormat);
+
+                          return (
+                            <View key={row.id} style={{ marginTop: 8 }}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 3 }}>
+                                <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#fbbf24' : '#b45309' }}>
+                                  Hàng #{rIdx + 2}
+                                </Text>
+                                <TouchableOpacity
+                                  onPress={() => {
+                                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                    setExtraLine1Rows(prev => prev.filter(x => x.id !== row.id));
+                                  }}
+                                  style={{ flexDirection: 'row', alignItems: 'center', gap: 2, paddingHorizontal: 4 }}
+                                >
+                                  <Ionicons name="close-circle-outline" size={13} color="#ef4444" />
+                                  <Text style={{ fontSize: 10, fontWeight: '800', color: '#ef4444' }}>Xóa dòng</Text>
+                                </TouchableOpacity>
+                              </View>
+
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                <View style={{ flex: 1, position: 'relative', justifyContent: 'center' }}>
+                                  <TextInput
+                                    ref={el => {
+                                      extraRowInputRefs.current[voiceKey] = el;
+                                    }}
+                                    style={[
+                                      styles.textInput,
+                                      {
+                                        marginBottom: 0,
+                                        height: 44,
+                                        paddingVertical: 0,
+                                        paddingHorizontal: 11,
+                                        paddingRight: 30,
+                                        fontSize: 15,
+                                        fontWeight: '900',
+                                        color: isDark ? '#fbbf24' : '#b45309',
+                                        borderColor: rowDigits >= 12 ? '#10b981' : (isDark ? '#334155' : '#cbd5e1'),
+                                      },
+                                    ]}
+                                    value={row.value}
+                                    onPressIn={() => {
+                                      setFocusedRowTarget({ group: 'line1', extraId: row.id });
+                                      setActiveSuggestInputKey(voiceKey);
+                                    }}
+                                    onFocus={() => {
+                                      setFocusedRowTarget({ group: 'line1', extraId: row.id });
+                                      setActiveSuggestInputKey(voiceKey);
+                                    }}
+                                    onChangeText={t =>
+                                      setExtraLine1Rows(prev => prev.map(x => (x.id === row.id ? { ...x, value: t } : x)))
+                                    }
+                                    onEndEditing={() =>
+                                      setExtraLine1Rows(prev =>
+                                        prev.map(x =>
+                                          x.id === row.id ? { ...x, value: sanitizeVoiceStampInput(x.value, true) } : x
+                                        )
+                                      )
+                                    }
+                                    placeholder={`Nhập / nói Dòng 1 #${rIdx + 2}`}
+                                    placeholderTextColor="#64748b"
+                                    keyboardType="default"
+                                    autoCorrect={false}
+                                    autoCapitalize="none"
+                                  />
+                                  {!!row.value && (
+                                    <TouchableOpacity
+                                      onPress={() =>
+                                        setExtraLine1Rows(prev => prev.map(x => (x.id === row.id ? { ...x, value: '' } : x)))
+                                      }
+                                      style={{ position: 'absolute', right: 6, padding: 4 }}
+                                    >
+                                      <Ionicons name="close-circle" size={18} color="#94a3b8" />
+                                    </TouchableOpacity>
+                                  )}
+                                </View>
+
+                                <TextInput
+                                  value={row.qty}
+                                  onChangeText={t => {
+                                    const onlyDigits = t.replace(/[^0-9]/g, '');
+                                    setExtraLine1Rows(prev => prev.map(x => (x.id === row.id ? { ...x, qty: onlyDigits } : x)));
+                                  }}
+                                  keyboardType="number-pad"
+                                  placeholder="SL"
+                                  placeholderTextColor="#64748b"
+                                  style={{
+                                    width: 52,
+                                    height: 44,
+                                    borderRadius: 10,
+                                    borderWidth: 1.5,
+                                    borderColor: parseInt(row.qty, 10) > 0 ? '#10b981' : '#f59e0b',
+                                    backgroundColor: isDark ? '#1e293b' : '#ffffff',
+                                    color: isDark ? '#34d399' : '#047857',
+                                    fontSize: 15.5,
+                                    fontWeight: '900',
+                                    textAlign: 'center',
+                                  }}
+                                />
+
+                                <TouchableOpacity
+                                  onPress={() => handleToggleManualVoice(voiceKey)}
+                                  activeOpacity={0.8}
+                                  style={{
+                                    width: 44,
+                                    height: 44,
+                                    borderRadius: 11,
+                                    backgroundColor: activeVoiceField === voiceKey ? '#dc2626' : '#0284c7',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  }}
+                                >
+                                  <Ionicons name={activeVoiceField === voiceKey ? 'stop' : 'mic'} size={20} color="#ffffff" />
+                                </TouchableOpacity>
+                              </View>
+
+                              {activeVoiceField === voiceKey && (
+                                <Text style={{ fontSize: 11, fontWeight: '800', color: '#f87171', marginTop: 3 }}>
+                                  🎙️ Đang nghe Dòng 1 #{rIdx + 2}...
+                                </Text>
+                              )}
+                              {!!rowDec?.product_name_full && (
+                                <Text style={{ fontSize: 10.5, fontWeight: '700', color: isDark ? '#cbd5e1' : '#475569', marginTop: 2, marginLeft: 28 }} numberOfLines={1}>
+                                  ↳ {rowDec.product_name_full}
+                                </Text>
+                              )}
+                              {rowSugs.length === 0 &&
+                                renderRecentLine1Dropdown(voiceKey, row.value, val =>
+                                  setExtraLine1Rows(prev => prev.map(x => (x.id === row.id ? { ...x, value: val } : x)))
+                                )}
+                              {rowSugs.length > 0 && (
+                                <View
+                                  style={{
+                                    marginTop: 5,
+                                    marginLeft: 28,
+                                    padding: 7,
+                                    borderRadius: 10,
+                                    backgroundColor: isDark ? 'rgba(136, 19, 55, 0.28)' : '#fff1f2',
+                                    borderWidth: 1,
+                                    borderColor: '#f43f5e',
+                                    gap: 4,
+                                  }}
+                                >
+                                  {rowSugs.map(sug => (
+                                    <TouchableOpacity
+                                      key={sug.value}
+                                      onPress={() => {
+                                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                        setExtraLine1Rows(prev =>
+                                          prev.map(x => (x.id === row.id ? { ...x, value: sug.value } : x))
+                                        );
+                                      }}
+                                      style={{
+                                        paddingHorizontal: 8,
+                                        paddingVertical: 5,
+                                        borderRadius: 8,
+                                        backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                                        borderWidth: 1,
+                                        borderColor: isDark ? '#334155' : '#fecdd3',
+                                      }}
+                                    >
+                                      <Text style={{ fontSize: 12.5, fontWeight: '900' }}>
+                                        {sug.segments.map((seg, sIdx) => (
+                                          <Text
+                                            key={sIdx}
+                                            style={
+                                              seg.highlight
+                                                ? { color: '#ef4444', backgroundColor: isDark ? 'rgba(239,68,68,0.24)' : '#fee2e2', fontWeight: '900' }
+                                                : { color: isDark ? '#fbbf24' : '#b45309' }
+                                            }
+                                          >
+                                            {seg.text}
+                                          </Text>
+                                        ))}
+                                      </Text>
+                                    </TouchableOpacity>
+                                  ))}
+                                </View>
+                              )}
+                            </View>
+                          );
+                        })}
+                      </View>
+
+                      {/* DÒNG 2 (HỖ TRỢ NHIỀU DÒNG NGÀY/NGUỒN GỐC + CỘT SỐ LƯỢNG TỰ TRỪ) */}
+                      <View>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, flexWrap: 'wrap', gap: 4 }}>
+                          <Text style={{ fontSize: 11.5, fontWeight: '900', color: isDark ? '#34d399' : '#047857' }}>
+                            DÒNG 2 (16 SỐ · NGÀY & NGUỒN){hasMultiL2 ? ` · ${extraLine2Rows.length + 1} DÒNG` : ':'}
+                          </Text>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <TouchableOpacity
+                              onPress={handleAddExtraLine2Row}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 3,
+                                paddingHorizontal: 7,
+                                paddingVertical: 3,
+                                borderRadius: 6,
+                                backgroundColor: isDark ? 'rgba(16, 185, 129, 0.2)' : '#d1fae5',
+                                borderWidth: 1,
+                                borderColor: '#10b981',
+                              }}
+                            >
+                              <Ionicons name="add-circle" size={12} color={isDark ? '#34d399' : '#047857'} />
+                              <Text style={{ fontSize: 10, fontWeight: '900', color: isDark ? '#34d399' : '#047857' }}>
+                                Thêm dòng
+                              </Text>
+                            </TouchableOpacity>
+
+                            {!hasMultiL2 && (
+                              <Text style={{ fontSize: 11, fontWeight: '900', color: l2Digits === 16 ? '#10b981' : '#94a3b8' }}>
+                                {l2Digits}/16 số
+                              </Text>
+                            )}
+                          </View>
+                        </View>
+
+                        {hasMultiL2 && (
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                            <Text style={{ flex: 1, fontSize: 10, fontWeight: '800', color: isDark ? '#94a3b8' : '#64748b' }}>
+                              Hàng #1 (tự trừ từ {countNum} thùng)
+                            </Text>
+                            <Text style={{ width: 52, textAlign: 'center', fontSize: 10, fontWeight: '900', color: '#10b981' }}>
+                              SL
+                            </Text>
+                            <View style={{ width: 44 }} />
+                          </View>
+                        )}
+
+                        {/* DÒNG 2 - HÀNG #1 (GỐC — THẲNG CỘT TUYỆT ĐỐI 44px) */}
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <View style={{ flex: 1, position: 'relative', justifyContent: 'center' }}>
+                            <TextInput
+                              ref={manualLine2InputRef}
+                              style={[
+                                styles.textInput,
+                                {
+                                  marginBottom: 0,
+                                  height: 44,
+                                  paddingVertical: 0,
+                                  paddingHorizontal: 11,
+                                  paddingRight: 30,
+                                  fontSize: hasMultiL2 ? 15 : 16.5,
+                                  fontWeight: '900',
+                                  color: isDark ? '#34d399' : '#047857',
+                                  borderColor: l2Digits === 16 ? '#10b981' : (isDark ? '#334155' : '#cbd5e1'),
+                                },
+                              ]}
+                              value={manualLine2}
+                              onPressIn={() => {
+                                setFocusedRowTarget({ group: 'line2', extraId: null });
+                                setActiveSuggestInputKey('line2');
+                              }}
+                              onFocus={() => {
+                                setFocusedRowTarget({ group: 'line2', extraId: null });
+                                setActiveSuggestInputKey('line2');
+                              }}
+                              onChangeText={setManualLine2}
+                              onEndEditing={() => setManualLine2(sanitizeVoiceStampInput(manualLine2, false))}
+                              placeholder="Đọc 1 lèo 16 số Dòng 2"
+                              placeholderTextColor="#64748b"
+                              keyboardType="default"
+                              autoCorrect={false}
+                              autoCapitalize="none"
+                              returnKeyType="done"
+                            />
+                            {!!manualLine2 && (
+                              <TouchableOpacity
+                                onPress={() => setManualLine2('')}
+                                style={{ position: 'absolute', right: 6, padding: 4 }}
+                              >
+                                <Ionicons name="close-circle" size={18} color="#94a3b8" />
+                              </TouchableOpacity>
+                            )}
+                          </View>
+
+                          {hasMultiL2 && (
+                            <TextInput
+                              value={String(l2PrimaryQty)}
+                              onChangeText={t => handlePrimaryQtyManualEdit('line2', t, countNum)}
+                              keyboardType="number-pad"
+                              placeholder="SL"
+                              placeholderTextColor="#64748b"
+                              style={{
+                                width: 52,
+                                height: 44,
+                                borderRadius: 10,
+                                borderWidth: 1.5,
+                                borderColor: l2PrimaryQty > 0 ? '#10b981' : '#ef4444',
+                                backgroundColor: isDark ? 'rgba(16, 185, 129, 0.14)' : '#ecfdf5',
+                                color: isDark ? '#34d399' : '#047857',
+                                fontSize: 15.5,
+                                fontWeight: '900',
+                                textAlign: 'center',
+                              }}
+                            />
+                          )}
+
+                          <TouchableOpacity
+                            onPress={() => handleToggleManualVoice('line2')}
+                            activeOpacity={0.8}
+                            style={{
+                              width: 44,
+                              height: 44,
+                              borderRadius: 11,
+                              backgroundColor: activeVoiceField === 'line2' ? '#dc2626' : '#059669',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            <Ionicons name={activeVoiceField === 'line2' ? 'stop' : 'mic'} size={20} color="#ffffff" />
+                          </TouchableOpacity>
+                        </View>
+
+                        {activeVoiceField === 'line2' && (
+                          <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#f87171', marginTop: 4 }}>
+                            🎙️ Đang nghe Dòng 2 #1... (đọc liền 16 chữ số)
+                          </Text>
+                        )}
+                        {!!cleanL2 && cleanL2 !== manualLine2 && (
+                          <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#34d399', marginTop: 3 }}>
+                            → Chuẩn hóa: {cleanL2}
+                          </Text>
+                        )}
+                        {l2Sugs.length === 0 && renderRecentLine2Dropdown('line2', manualLine2, setManualLine2)}
+
+                        {l2Errors.length > 0 && (
+                          <View style={{ marginTop: 4, gap: 2 }}>
+                            {l2Errors.map((errMsg, eIdx) => (
+                              <Text key={eIdx} style={{ fontSize: 11, fontWeight: '800', color: '#ef4444' }}>
+                                ⚠️ {errMsg}
+                              </Text>
+                            ))}
+                          </View>
+                        )}
+
+                        {l2Sugs.length > 0 && (
+                          <View
+                            style={{
+                              marginTop: 6,
+                              padding: 8,
+                              borderRadius: 10,
+                              backgroundColor: isDark ? 'rgba(136, 19, 55, 0.28)' : '#fff1f2',
+                              borderWidth: 1,
+                              borderColor: '#f43f5e',
+                              gap: 5,
+                            }}
+                          >
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#fda4af' : '#be123c' }}>
+                              ✨ Gợi ý đủ 16 số (chữ đỏ là số thiếu/khác — chạm để điền):
+                            </Text>
+                            {l2Sugs.map(sug => (
+                              <TouchableOpacity
+                                key={sug.value}
+                                onPress={() => {
+                                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                  setManualLine2(sug.value);
+                                }}
+                                style={{
+                                  paddingHorizontal: 9,
+                                  paddingVertical: 6,
+                                  borderRadius: 8,
+                                  backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                                  borderWidth: 1,
+                                  borderColor: isDark ? '#334155' : '#fecdd3',
+                                }}
+                              >
+                                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                                  <Text style={{ fontSize: 13, fontWeight: '900', letterSpacing: 0.4, flex: 1 }}>
+                                    {sug.segments.map((seg, sIdx) => (
+                                      <Text
+                                        key={sIdx}
+                                        style={
+                                          seg.highlight
+                                            ? { color: '#ef4444', backgroundColor: isDark ? 'rgba(239,68,68,0.25)' : '#fee2e2', fontWeight: '900' }
+                                            : { color: isDark ? '#34d399' : '#047857' }
+                                        }
+                                      >
+                                        {seg.text}
+                                      </Text>
+                                    ))}
+                                  </Text>
+                                  <Text
+                                    style={{
+                                      fontSize: 9,
+                                      fontWeight: '800',
+                                      color: isDark ? '#cbd5e1' : '#475569',
+                                      backgroundColor: isDark ? '#1e293b' : '#f1f5f9',
+                                      paddingHorizontal: 5,
+                                      paddingVertical: 1,
+                                      borderRadius: 4,
+                                    }}
+                                  >
+                                    {sug.source === 'history' ? 'Lịch sử' : 'Quy tắc'}
+                                  </Text>
+                                </View>
+                                <Text style={{ fontSize: 10, color: isDark ? '#94a3b8' : '#475569', marginTop: 2 }}>
+                                  {sug.summary}
+                                </Text>
+                              </TouchableOpacity>
+                            ))}
+                          </View>
+                        )}
+
+                        {/* CÁC DÒNG 2 PHỤ (#2, #3...) KHI BẤM [+ THÊM DÒNG] */}
+                        {extraLine2Rows.map((row, rIdx) => {
+                          const voiceKey = `line2_extra:${row.id}`;
+                          const rowClean = sanitizeVoiceStampInput(row.value, false);
+                          const rowDigits = rowClean.length;
+                          const rowErrors = rowClean.length >= 13 ? diagnoseLine2Errors(rowClean, dictMap) : [];
+                          const rowSugs = suggestLine2Fixes(rowClean, dictMap, l2Corpus);
+                          const rowDec = decodeStamp(cleanL1, rowClean, dictMap, activeFormat);
+
+                          return (
+                            <View key={row.id} style={{ marginTop: 8 }}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 3 }}>
+                                <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#34d399' : '#047857' }}>
+                                  Hàng #{rIdx + 2}
+                                </Text>
+                                <TouchableOpacity
+                                  onPress={() => {
+                                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                    setExtraLine2Rows(prev => prev.filter(x => x.id !== row.id));
+                                  }}
+                                  style={{ flexDirection: 'row', alignItems: 'center', gap: 2, paddingHorizontal: 4 }}
+                                >
+                                  <Ionicons name="close-circle-outline" size={13} color="#ef4444" />
+                                  <Text style={{ fontSize: 10, fontWeight: '800', color: '#ef4444' }}>Xóa dòng</Text>
+                                </TouchableOpacity>
+                              </View>
+
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                <View style={{ flex: 1, position: 'relative', justifyContent: 'center' }}>
+                                  <TextInput
+                                    ref={el => {
+                                      extraRowInputRefs.current[voiceKey] = el;
+                                    }}
+                                    style={[
+                                      styles.textInput,
+                                      {
+                                        marginBottom: 0,
+                                        height: 44,
+                                        paddingVertical: 0,
+                                        paddingHorizontal: 11,
+                                        paddingRight: 30,
+                                        fontSize: 15,
+                                        fontWeight: '900',
+                                        color: isDark ? '#34d399' : '#047857',
+                                        borderColor: rowDigits === 16 ? '#10b981' : (isDark ? '#334155' : '#cbd5e1'),
+                                      },
+                                    ]}
+                                    value={row.value}
+                                    onPressIn={() => {
+                                      setFocusedRowTarget({ group: 'line2', extraId: row.id });
+                                      setActiveSuggestInputKey(voiceKey);
+                                    }}
+                                    onFocus={() => {
+                                      setFocusedRowTarget({ group: 'line2', extraId: row.id });
+                                      setActiveSuggestInputKey(voiceKey);
+                                    }}
+                                    onChangeText={t =>
+                                      setExtraLine2Rows(prev => prev.map(x => (x.id === row.id ? { ...x, value: t } : x)))
+                                    }
+                                    onEndEditing={() =>
+                                      setExtraLine2Rows(prev =>
+                                        prev.map(x =>
+                                          x.id === row.id ? { ...x, value: sanitizeVoiceStampInput(x.value, false) } : x
+                                        )
+                                      )
+                                    }
+                                    placeholder={`Nhập / nói 16 số #${rIdx + 2}`}
+                                    placeholderTextColor="#64748b"
+                                    keyboardType="default"
+                                    autoCorrect={false}
+                                    autoCapitalize="none"
+                                  />
+                                  {!!row.value && (
+                                    <TouchableOpacity
+                                      onPress={() =>
+                                        setExtraLine2Rows(prev => prev.map(x => (x.id === row.id ? { ...x, value: '' } : x)))
+                                      }
+                                      style={{ position: 'absolute', right: 6, padding: 4 }}
+                                    >
+                                      <Ionicons name="close-circle" size={18} color="#94a3b8" />
+                                    </TouchableOpacity>
+                                  )}
+                                </View>
+
+                                <TextInput
+                                  value={row.qty}
+                                  onChangeText={t => {
+                                    const onlyDigits = t.replace(/[^0-9]/g, '');
+                                    setExtraLine2Rows(prev => prev.map(x => (x.id === row.id ? { ...x, qty: onlyDigits } : x)));
+                                  }}
+                                  keyboardType="number-pad"
+                                  placeholder="SL"
+                                  placeholderTextColor="#64748b"
+                                  style={{
+                                    width: 52,
+                                    height: 44,
+                                    borderRadius: 10,
+                                    borderWidth: 1.5,
+                                    borderColor: parseInt(row.qty, 10) > 0 ? '#10b981' : '#f59e0b',
+                                    backgroundColor: isDark ? '#1e293b' : '#ffffff',
+                                    color: isDark ? '#fbbf24' : '#b45309',
+                                    fontSize: 15.5,
+                                    fontWeight: '900',
+                                    textAlign: 'center',
+                                  }}
+                                />
+
+                                <TouchableOpacity
+                                  onPress={() => handleToggleManualVoice(voiceKey)}
+                                  activeOpacity={0.8}
+                                  style={{
+                                    width: 44,
+                                    height: 44,
+                                    borderRadius: 11,
+                                    backgroundColor: activeVoiceField === voiceKey ? '#dc2626' : '#059669',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  }}
+                                >
+                                  <Ionicons name={activeVoiceField === voiceKey ? 'stop' : 'mic'} size={20} color="#ffffff" />
+                                </TouchableOpacity>
+                              </View>
+
+                              {activeVoiceField === voiceKey && (
+                                <Text style={{ fontSize: 11, fontWeight: '800', color: '#f87171', marginTop: 3 }}>
+                                  🎙️ Đang nghe Dòng 2 #{rIdx + 2}...
+                                </Text>
+                              )}
+                              {!!rowDec?.traceability_full && (
+                                <Text style={{ fontSize: 10.5, fontWeight: '700', color: isDark ? '#cbd5e1' : '#475569', marginTop: 2, marginLeft: 28 }} numberOfLines={1}>
+                                  ↳ {rowDec.traceability_full}
+                                </Text>
+                              )}
+                              {rowSugs.length === 0 &&
+                                renderRecentLine2Dropdown(voiceKey, row.value, val =>
+                                  setExtraLine2Rows(prev => prev.map(x => (x.id === row.id ? { ...x, value: val } : x)))
+                                )}
+                              {rowErrors.length > 0 && (
+                                <View style={{ marginTop: 3, marginLeft: 28, gap: 1 }}>
+                                  {rowErrors.map((errMsg, eIdx) => (
+                                    <Text key={eIdx} style={{ fontSize: 10.5, fontWeight: '800', color: '#ef4444' }}>
+                                      ⚠️ {errMsg}
+                                    </Text>
+                                  ))}
+                                </View>
+                              )}
+                              {rowSugs.length > 0 && (
+                                <View
+                                  style={{
+                                    marginTop: 5,
+                                    marginLeft: 28,
+                                    padding: 7,
+                                    borderRadius: 10,
+                                    backgroundColor: isDark ? 'rgba(136, 19, 55, 0.28)' : '#fff1f2',
+                                    borderWidth: 1,
+                                    borderColor: '#f43f5e',
+                                    gap: 4,
+                                  }}
+                                >
+                                  {rowSugs.map(sug => (
+                                    <TouchableOpacity
+                                      key={sug.value}
+                                      onPress={() => {
+                                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                        setExtraLine2Rows(prev =>
+                                          prev.map(x => (x.id === row.id ? { ...x, value: sug.value } : x))
+                                        );
+                                      }}
+                                      style={{
+                                        paddingHorizontal: 8,
+                                        paddingVertical: 5,
+                                        borderRadius: 8,
+                                        backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                                        borderWidth: 1,
+                                        borderColor: isDark ? '#334155' : '#fecdd3',
+                                      }}
+                                    >
+                                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                                        <Text style={{ fontSize: 12.5, fontWeight: '900', flex: 1 }}>
+                                          {sug.segments.map((seg, sIdx) => (
+                                            <Text
+                                              key={sIdx}
+                                              style={
+                                                seg.highlight
+                                                  ? { color: '#ef4444', backgroundColor: isDark ? 'rgba(239,68,68,0.25)' : '#fee2e2', fontWeight: '900' }
+                                                  : { color: isDark ? '#34d399' : '#047857' }
+                                              }
+                                            >
+                                              {seg.text}
+                                            </Text>
+                                          ))}
+                                        </Text>
+                                        <Text style={{ fontSize: 9, fontWeight: '800', color: '#94a3b8' }}>
+                                          {sug.source === 'history' ? 'Lịch sử' : 'Quy tắc'}
+                                        </Text>
+                                      </View>
+                                      <Text style={{ fontSize: 9.5, color: isDark ? '#94a3b8' : '#475569', marginTop: 1 }}>
+                                        {sug.summary}
+                                      </Text>
+                                    </TouchableOpacity>
+                                  ))}
+                                </View>
+                              )}
+                            </View>
+                          );
+                        })}
+                      </View>
+                    </View>
+
+                    {/* 3. THẺ XEM TRƯỚC GIẢI MÃ TRỰC TIẾP */}
+                    <View
+                      style={{
+                        padding: 12,
+                        borderRadius: 14,
+                        backgroundColor: isDark ? '#1e1b4b' : '#f0fdf4',
+                        borderWidth: 1,
+                        borderColor: isDark ? '#4338ca' : '#86efac',
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                        <Text style={{ color: isDark ? '#a5b4fc' : '#15803d', fontSize: 10, fontWeight: '900' }}>
+                          🔍 GIẢI MÃ TỨC THÌ (OFFLINE):
+                        </Text>
+                        {dec.is_special_12 && (
+                          <View style={{ backgroundColor: '#065f46', paddingHorizontal: 6, paddingVertical: 1.5, borderRadius: 5, borderWidth: 1, borderColor: '#34d399' }}>
+                            <Text style={{ color: '#6ee7b7', fontSize: 9, fontWeight: '900' }}>⭐ NGOẠI LỆ 12 SỐ</Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text style={{ color: isDark ? '#f8fafc' : '#0f172a', fontSize: 13.5, fontWeight: '800', lineHeight: 19 }}>
+                        {dec.product_name_full || 'Đang chờ đọc mã sản phẩm (Dòng 1)...'}
+                      </Text>
+                      <Text style={{ color: isDark ? '#cbd5e1' : '#475569', fontSize: 11, marginTop: 4, lineHeight: 16 }}>
+                        {dec.traceability_full || 'Đang chờ đủ 16 số Dòng 2 để giải mã ngày ĐG, nhập NL & vùng miền...'}
+                      </Text>
+                    </View>
+
+                    {/* 4. KHỐI SỐ LƯỢNG THÙNG & NÚT LƯU / CHỐT SIÊU TỐC */}
+                    <View
+                      style={{
+                        padding: 12,
+                        borderRadius: 16,
+                        backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                        borderWidth: 1,
+                        borderColor: isDark ? '#1e293b' : '#e2e8f0',
+                        gap: 10,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ fontSize: 11.5, fontWeight: '800', color: isDark ? '#cbd5e1' : '#334155' }}>
+                            Số thùng tạo (cố định {manualWeight || '20'} Kg/thùng):
+                          </Text>
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                            {(() => {
+                              const rem = Math.max(1, activePallet.target_qty - boxes.length);
+                              const chips = Array.from(new Set([String(rem), '1', '5', '10', '15', '20']));
+                              return chips.map(c => {
+                                const isSel = manualCount === c;
+                                const label = c === String(rem) && rem > 1 ? `Đủ (${rem})` : c === '1' ? '1 thùng' : `+${c}`;
+                                return (
+                                  <TouchableOpacity
+                                    key={c}
+                                    onPress={() => setManualCount(c)}
+                                    style={{
+                                      paddingHorizontal: 9,
+                                      paddingVertical: 5,
+                                      borderRadius: 8,
+                                      backgroundColor: isSel
+                                        ? (isDark ? 'rgba(245, 158, 11, 0.22)' : '#fef3c7')
+                                        : (isDark ? '#1e293b' : '#f1f5f9'),
+                                      borderWidth: 1,
+                                      borderColor: isSel ? '#f59e0b' : (isDark ? '#334155' : '#cbd5e1'),
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: 11,
+                                        fontWeight: '800',
+                                        color: isSel ? (isDark ? '#fbbf24' : '#b45309') : (isDark ? '#cbd5e1' : '#475569'),
+                                      }}
+                                    >
+                                      {label}
+                                    </Text>
+                                  </TouchableOpacity>
+                                );
+                              });
+                            })()}
+                          </View>
+                        </View>
+
+                        <TextInput
+                          value={manualCount}
+                          onChangeText={setManualCount}
+                          keyboardType="number-pad"
+                          style={{
+                            width: 62,
+                            height: 44,
+                            borderRadius: 10,
+                            borderWidth: 1.5,
+                            borderColor: '#f59e0b',
+                            backgroundColor: isDark ? '#1e293b' : '#fffbeb',
+                            color: isDark ? '#fbbf24' : '#b45309',
+                            fontSize: 18,
+                            fontWeight: '900',
+                            textAlign: 'center',
+                          }}
+                        />
+                      </View>
+
+                      {pureProofPhotoUri && (
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: 6,
+                            borderRadius: 10,
+                            backgroundColor: isDark ? 'rgba(16, 185, 129, 0.12)' : '#ecfdf5',
+                            borderWidth: 1,
+                            borderColor: isDark ? 'rgba(16, 185, 129, 0.4)' : '#6ee7b7',
+                          }}
+                        >
+                          <Image
+                            source={{ uri: pureProofPhotoUri }}
+                            style={{ width: 38, height: 38, borderRadius: 7, backgroundColor: '#0f172a' }}
+                          />
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ fontSize: 11, fontWeight: '800', color: isDark ? '#34d399' : '#047857' }}>
+                              📷 Đã đính kèm ảnh đối soát
+                            </Text>
+                            <Text style={{ fontSize: 9.5, color: isDark ? '#94a3b8' : '#64748b' }}>
+                              Tự động đồng bộ vào LOT để Server kiểm tra chéo
+                            </Text>
+                          </View>
+                          <TouchableOpacity
+                            onPress={() => setPureProofPhotoUri(null)}
+                            style={{ padding: 4 }}
+                          >
+                            <Ionicons name="close-circle" size={18} color="#ef4444" />
+                          </TouchableOpacity>
+                        </View>
+                      )}
+
+                      <View style={{ flexDirection: 'row', gap: 8 }}>
+                        <TouchableOpacity
+                          onPress={handleCapturePureProofPhoto}
+                          activeOpacity={0.85}
+                          style={{
+                            width: 50,
+                            height: 50,
+                            borderRadius: 14,
+                            backgroundColor: pureProofPhotoUri
+                              ? (isDark ? 'rgba(16, 185, 129, 0.22)' : '#d1fae5')
+                              : (isDark ? '#1e293b' : '#f1f5f9'),
+                            borderWidth: 1.5,
+                            borderColor: pureProofPhotoUri ? '#10b981' : (isDark ? '#475569' : '#cbd5e1'),
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <Ionicons
+                            name={pureProofPhotoUri ? 'camera' : 'camera-outline'}
+                            size={22}
+                            color={pureProofPhotoUri ? '#10b981' : (isDark ? '#cbd5e1' : '#334155')}
+                          />
+                        </TouchableOpacity>
+
+                        {boxes.length > 0 && (
+                          <TouchableOpacity
+                            onPress={handleCompletePallet}
+                            style={{
+                              paddingHorizontal: 14,
+                              height: 50,
+                              borderRadius: 14,
+                              backgroundColor: '#d97706',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexDirection: 'row',
+                              gap: 5,
+                            }}
+                          >
+                            <Ionicons name="lock-closed" size={16} color="#ffffff" />
+                            <Text style={{ color: '#ffffff', fontSize: 12.5, fontWeight: '900' }}>
+                              Chốt lẻ ({boxes.length})
+                            </Text>
+                          </TouchableOpacity>
+                        )}
+
+                        <TouchableOpacity
+                          onPress={handlePureVoiceSaveAndAdvance}
+                          disabled={!cleanL1 && !cleanL2}
+                          activeOpacity={0.85}
+                          style={{
+                            flex: 1,
+                            height: 50,
+                            borderRadius: 14,
+                            backgroundColor: !cleanL1 && !cleanL2 ? '#64748b' : '#059669',
+                            opacity: !cleanL1 && !cleanL2 ? 0.5 : 1,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 8,
+                            paddingHorizontal: 12,
+                          }}
+                        >
+                          <Ionicons name="checkmark-done-circle" size={20} color="#ffffff" />
+                          <Text style={{ color: '#ffffff', fontSize: 13.5, fontWeight: '900' }} numberOfLines={1}>
+                            {willCompletePallet && nextSttPreview && nextSttPreview !== activePallet.code
+                              ? `Lưu ${countNum} thùng & Sang ${nextSttPreview}`
+                              : willCompletePallet
+                                ? `Lưu ${countNum} thùng & Chốt ${activePallet.code}`
+                                : `Lưu +${countNum} thùng vào ${activePallet.code}`}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  </>
+                );
+              })()}
+
+              {/* 5. DANH SÁCH THÙNG ĐÃ LƯU TRONG PALLET HIỆN TẠI (NẾU GHÉP NHIỀU ĐỢT) */}
+              {boxes.length > 0 && (
+                <View style={{ gap: 6, marginTop: 4 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Text style={{ fontSize: 11, fontWeight: '800', color: isDark ? '#94a3b8' : '#64748b' }}>
+                      ĐÃ LƯU TRONG PALLET {activePallet.code} ({boxes.length} THÙNG):
+                    </Text>
+                    <TouchableOpacity onPress={onNavigateToPallets}>
+                      <Text style={styles.seeAllText}>Xem tất cả Pallet →</Text>
+                    </TouchableOpacity>
+                  </View>
+                  {boxes.slice(-8).reverse().map(b => (
+                    <View key={b.id} style={styles.stampBoxCard}>
+                      <View style={styles.stampBoxHeader}>
+                        <View style={styles.stampBoxIndexBadge}>
+                          <Text style={styles.stampBoxIndexText}>#{b.box_index}</Text>
+                        </View>
+                        <Text style={styles.stampBoxCodeText} numberOfLines={1}>
+                          {b.stamp_line1 || b.lot_code || '---'}
+                        </Text>
+                        <View style={styles.stampBoxWeightBadge}>
+                          <Text style={styles.stampBoxWeightText}>{b.weight} {b.unit || 'Kg'}</Text>
+                        </View>
+                        <TouchableOpacity onPress={() => handleDeleteBox(b)} style={{ padding: 4 }}>
+                          <Ionicons name="trash-outline" size={17} color="#ef4444" />
+                        </TouchableOpacity>
+                      </View>
+                      {b.product_name ? (
+                        <Text style={styles.stampBoxTitle} numberOfLines={1}>{b.product_name}</Text>
+                      ) : null}
+                      {b.stamp_line2 ? (
+                        <Text style={styles.stampBoxSub} numberOfLines={1}>Dòng 2: {b.stamp_line2}</Text>
+                      ) : null}
+                    </View>
+                  ))}
+                </View>
+              )}
+            </ScrollView>
+          )}
+        </View>
+      ) : (
+      <>
       {/* ── HARDWARE VOLUME KEY HINT & TORCH ─────────────── */}
       <View style={styles.volumeBar}>
         <View style={styles.volumeKeyHintBadge}>
@@ -1533,22 +4018,219 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
         )}
       </View>
 
+      {/* ── CÔNG TẮC QUÉT NHANH KHO ĐÔNG ──────────────────── */}
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          backgroundColor: quickStampMode
+            ? (isDark ? 'rgba(245, 158, 11, 0.16)' : '#fffbeb')
+            : (isDark ? '#0f172a' : '#f8fafc'),
+          borderBottomWidth: 1,
+          borderBottomColor: quickStampMode ? '#f59e0b' : (isDark ? '#1e293b' : '#e2e8f0'),
+        }}
+      >
+        <TouchableOpacity
+          onPress={handleToggleQuickStampMode}
+          activeOpacity={0.8}
+          style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}
+        >
+          <Ionicons
+            name={quickStampMode ? 'flash' : 'flash-outline'}
+            size={16}
+            color={quickStampMode ? '#f59e0b' : (isDark ? '#94a3b8' : '#64748b')}
+          />
+          <Text
+            style={{
+              fontSize: 12,
+              fontWeight: '800',
+              color: quickStampMode
+                ? (isDark ? '#fbbf24' : '#b45309')
+                : (isDark ? '#cbd5e1' : '#334155'),
+            }}
+            numberOfLines={1}
+          >
+            {quickStampMode
+              ? 'Quét Nhanh: BẬT (chụp 1-3 ảnh → Xong nhảy +1)'
+              : 'Quét Nhanh Kho Đông (Tắt · đang dùng quy trình chuẩn)'}
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          onPress={handleToggleQuickStampMode}
+          activeOpacity={0.8}
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 4,
+            borderRadius: 999,
+            backgroundColor: quickStampMode ? '#f59e0b' : (isDark ? '#334155' : '#cbd5e1'),
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 11,
+              fontWeight: '900',
+              color: quickStampMode ? '#0f172a' : (isDark ? '#e2e8f0' : '#334155'),
+            }}
+          >
+            {quickStampMode ? 'BẬT' : 'TẮT'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* ── KHAY QUÉT NHANH ĐA ẢNH (CHỈ HIỆN KHI BẬT QUÉT NHANH) ── */}
+      {quickStampMode && activePallet && (
+        <View
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            backgroundColor: isDark ? 'rgba(245, 158, 11, 0.1)' : '#fffbeb',
+            borderBottomWidth: 1,
+            borderBottomColor: isDark ? 'rgba(245, 158, 11, 0.35)' : '#fde68a',
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <Text style={{ fontSize: 11, fontWeight: '800', color: isDark ? '#fbbf24' : '#92400e' }}>
+              ⚡ Ảnh gom {activePallet.code} ({quickShots.length}/3)
+            </Text>
+            <View
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 2,
+                borderRadius: 6,
+                backgroundColor: isDark ? 'rgba(245, 158, 11, 0.2)' : '#fef3c7',
+                borderWidth: 1,
+                borderColor: '#f59e0b',
+              }}
+            >
+              <Text style={{ fontSize: 10, fontWeight: '900', color: isDark ? '#fbbf24' : '#92400e' }}>
+                Mặc định x{activePallet.target_qty || defaultTargetQty || 30} thùng
+              </Text>
+            </View>
+          </View>
+
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {[0, 1, 2].map(idx => {
+              const shot = quickShots[idx];
+              if (shot) {
+                return (
+                  <View
+                    key={shot.id}
+                    style={{
+                      width: 54,
+                      height: 40,
+                      borderRadius: 8,
+                      overflow: 'hidden',
+                      borderWidth: 1.5,
+                      borderColor: '#f59e0b',
+                      backgroundColor: '#000',
+                    }}
+                  >
+                    <Image
+                      source={{ uri: shot.cropUri || shot.photoUri }}
+                      style={{ width: '100%', height: '100%' }}
+                      resizeMode="cover"
+                    />
+                    <TouchableOpacity
+                      onPress={() => setQuickShots(prev => prev.filter(s => s.id !== shot.id))}
+                      style={{
+                        position: 'absolute',
+                        top: 2,
+                        right: 2,
+                        width: 16,
+                        height: 16,
+                        borderRadius: 8,
+                        backgroundColor: '#dc2626',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Ionicons name="close" size={11} color="#ffffff" />
+                    </TouchableOpacity>
+                  </View>
+                );
+              }
+              return (
+                <TouchableOpacity
+                  key={idx}
+                  onPress={handleQuickStampCapture}
+                  disabled={isQuickCapturing}
+                  style={{
+                    width: 54,
+                    height: 40,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderStyle: 'dashed',
+                    borderColor: isDark ? 'rgba(245, 158, 11, 0.5)' : '#d97706',
+                    backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Ionicons name="camera-outline" size={14} color={isDark ? '#fbbf24' : '#b45309'} />
+                  <Text style={{ fontSize: 9, fontWeight: '700', color: isDark ? '#fbbf24' : '#b45309' }}>+{idx + 1}</Text>
+                </TouchableOpacity>
+              );
+            })}
+
+            <TouchableOpacity
+              onPress={handleQuickFinishPallet}
+              disabled={quickShots.length === 0 || isQuickSubmitting}
+              activeOpacity={0.85}
+              style={{
+                flex: 1,
+                height: 40,
+                borderRadius: 10,
+                backgroundColor: quickShots.length === 0 ? '#64748b' : '#059669',
+                opacity: quickShots.length === 0 || isQuickSubmitting ? 0.55 : 1,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 5,
+                paddingHorizontal: 8,
+              }}
+            >
+              {isQuickSubmitting ? (
+                <ActivityIndicator color="#ffffff" size="small" />
+              ) : (
+                <Ionicons name="checkmark-done-circle" size={16} color="#ffffff" />
+              )}
+              <Text style={{ color: '#ffffff', fontSize: 12, fontWeight: '900' }} numberOfLines={1}>
+                {(() => {
+                  const nextStt = getNextSTT(activePallet.code);
+                  return nextStt && nextStt !== activePallet.code
+                    ? `Xong ${activePallet.code} → ${nextStt}`
+                    : `Xong ${activePallet.code}`;
+                })()}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
       {/* ── ACTION BUTTONS ────────────────────────────────── */}
       <View style={styles.actionRow}>
         <TouchableOpacity
-          style={[styles.captureActionBtn, (!activePallet || isScanning) && { opacity: 0.6 }]}
-          disabled={isScanning || isCapturingForWeb}
+          style={[styles.captureActionBtn, (!activePallet || isScanning || isQuickCapturing) && { opacity: 0.6 }]}
+          disabled={isScanning || isCapturingForWeb || isQuickCapturing}
           onPress={handleCaptureAndRecognize}
         >
-          {isScanning ? (
+          {isScanning || isQuickCapturing ? (
             <>
               <ActivityIndicator color="#ffffff" size="small" />
-              <Text numberOfLines={1} style={styles.captureActionText}>Đang đọc...</Text>
+              <Text numberOfLines={1} style={styles.captureActionText}>
+                {isQuickCapturing ? 'Đang chụp...' : 'Đang đọc...'}
+              </Text>
             </>
           ) : (
             <>
               <Ionicons name="camera" size={15} color="#ffffff" />
-              <Text numberOfLines={1} style={styles.captureActionText}>Chụp</Text>
+              <Text numberOfLines={1} style={styles.captureActionText}>
+                {quickStampMode ? `Chụp (${quickShots.length}/3)` : 'Chụp'}
+              </Text>
             </>
           )}
         </TouchableOpacity>
@@ -1684,6 +4366,8 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
           </>
         )}
       </ScrollView>
+      </>
+      )}
 
       {/* ── MODAL XÁC NHẬN KẾT QUẢ ĐỌC CON DẤU ────────────── */}
       {pendingStamp && (
@@ -1927,53 +4611,401 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
               style={{ flexShrink: 1 }}
               contentContainerStyle={{ paddingBottom: 16 }}
             >
-              <Text style={styles.inputLabel}>Dòng 1 (Ví dụ: 10102010204001):</Text>
-              <TextInput
-                style={styles.textInput}
-                value={manualLine1}
-                onChangeText={setManualLine1}
-                placeholder="Nhập dòng 1"
-                placeholderTextColor="#64748b"
-                keyboardType="number-pad"
-                returnKeyType="next"
-              />
-
-              <Text style={styles.inputLabel}>Dòng 2 (Ví dụ: 1110926001471609):</Text>
-              <TextInput
-                style={styles.textInput}
-                value={manualLine2}
-                onChangeText={setManualLine2}
-                placeholder="Nhập dòng 2"
-                placeholderTextColor="#64748b"
-                keyboardType="number-pad"
-                returnKeyType="next"
-              />
-
-              {/* Live preview giải mã trong modal thủ công */}
-              {(() => {
-                const dec = decodeStamp(manualLine1, manualLine2, dictMap, activeFormat);
-                if (!dec.product_name_full && !dec.traceability_full) return null;
-                return (
-                  <View style={{ backgroundColor: isDark ? '#1e1b4b' : '#f0fdf4', padding: 10, borderRadius: 12, borderWidth: 1, borderColor: isDark ? '#4338ca' : '#86efac', marginVertical: 8 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 3 }}>
-                      <Text style={{ color: isDark ? '#a5b4fc' : '#15803d', fontSize: 9, fontWeight: '800' }}>XEM TRƯỚC GIẢI MÃ:</Text>
-                      {dec.is_special_12 && (
-                        <View style={{ backgroundColor: '#065f46', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, borderWidth: 1, borderColor: '#34d399' }}>
-                          <Text style={{ color: '#6ee7b7', fontSize: 8, fontWeight: '800' }}>⭐ NGOẠI LỆ 12 SỐ</Text>
+              {/* GỢI Ý 10 DÃY SỐ KHÁC NHAU TRONG NGÀY (LƯỚI 2 CỘT THOÁNG RỘNG) */}
+              {dailyStampHistory.length > 0 && (
+                <View style={{ marginBottom: 10 }}>
+                  <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#94a3b8' : '#64748b', marginBottom: 6 }}>
+                    🕒 GỢI Ý TRONG NGÀY ({dailyStampHistory.length}/10) — BẤM ĐỂ ĐIỀN NHANH:
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                    }}
+                  >
+                    {dailyStampHistory.map((h, idx) => (
+                      <TouchableOpacity
+                        key={`${h.line1}-${h.line2}-${idx}`}
+                        onPress={() => {
+                          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                          Keyboard.dismiss();
+                          setManualLine1(h.line1);
+                          setManualLine2(h.line2);
+                        }}
+                        activeOpacity={0.8}
+                        style={{
+                          width: '48.5%',
+                          paddingHorizontal: 8,
+                          paddingVertical: 7,
+                          borderRadius: 10,
+                          backgroundColor: isDark ? '#1e293b' : '#f1f5f9',
+                          borderWidth: 1,
+                          borderColor:
+                            sanitizeVoiceStampInput(manualLine1, true) === h.line1 &&
+                            sanitizeVoiceStampInput(manualLine2, false) === h.line2
+                              ? '#f59e0b'
+                              : isDark
+                                ? '#334155'
+                                : '#cbd5e1',
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                          <Text style={{ fontSize: 10, fontWeight: '900', color: isDark ? '#fbbf24' : '#b45309', flex: 1 }} numberOfLines={1}>
+                            {h.line1 || '---'}
+                          </Text>
+                          {!!h.line1 && (
+                            <TouchableOpacity
+                              onPress={(e) => {
+                                e.stopPropagation();
+                                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                setManualLine1(h.line1);
+                              }}
+                              style={{
+                                paddingHorizontal: 4,
+                                paddingVertical: 1,
+                                borderRadius: 4,
+                                backgroundColor: isDark ? 'rgba(245,158,11,0.22)' : '#fef3c7',
+                              }}
+                            >
+                              <Text style={{ fontSize: 8, fontWeight: '800', color: isDark ? '#fbbf24' : '#92400e' }}>Chỉ D1</Text>
+                            </TouchableOpacity>
+                          )}
                         </View>
-                      )}
-                    </View>
-                    {dec.product_name_full && (
-                      <Text style={{ color: isDark ? '#f8fafc' : '#0f172a', fontSize: 12, fontWeight: '700', marginBottom: 2 }}>
-                        {dec.product_name_full}
-                      </Text>
-                    )}
-                    {dec.traceability_full && (
-                      <Text style={{ color: isDark ? '#cbd5e1' : '#475569', fontSize: 10 }}>
-                        {dec.traceability_full}
-                      </Text>
-                    )}
+                        {!!h.line2 && (
+                          <Text style={{ fontSize: 9.5, fontWeight: '700', color: isDark ? '#34d399' : '#047857', marginTop: 2 }} numberOfLines={1}>
+                            {h.line2}
+                          </Text>
+                        )}
+                        {(h.productTitle || h.traceSummary) ? (
+                          <Text style={{ fontSize: 9, color: isDark ? '#94a3b8' : '#475569', marginTop: 2 }} numberOfLines={1}>
+                            {[h.traceSummary, h.productTitle].filter(Boolean).join(' · ')}
+                          </Text>
+                        ) : null}
+                      </TouchableOpacity>
+                    ))}
                   </View>
+                </View>
+              )}
+
+              {(() => {
+                const cleanL1 = sanitizeVoiceStampInput(manualLine1, true);
+                const cleanL2 = sanitizeVoiceStampInput(manualLine2, false);
+                const l1Digits = cleanL1.replace(/[^0-9]/g, '').length;
+                const l2Digits = cleanL2.length;
+                const dec = decodeStamp(cleanL1, cleanL2, dictMap, activeFormat);
+                return (
+                  <>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4, marginBottom: 4 }}>
+                      <Text style={[styles.inputLabel, { marginTop: 0, marginBottom: 0 }]}>Dòng 1 (Bấm Mic để đọc hoặc gõ):</Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        {!!lastManualLine1 && lastManualLine1 !== cleanL1 && (
+                          <TouchableOpacity
+                            onPress={() => setManualLine1(lastManualLine1)}
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 2,
+                              borderRadius: 6,
+                              backgroundColor: isDark ? 'rgba(245, 158, 11, 0.2)' : '#fef3c7',
+                              borderWidth: 1,
+                              borderColor: '#f59e0b',
+                            }}
+                          >
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#fbbf24' : '#b45309' }}>
+                              ⚡ Dùng lại D1
+                            </Text>
+                          </TouchableOpacity>
+                        )}
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: '800',
+                            color: l1Digits >= 12 ? '#10b981' : '#94a3b8',
+                          }}
+                        >
+                          {l1Digits} số
+                        </Text>
+                      </View>
+                    </View>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <View style={{ flex: 1, position: 'relative', justifyContent: 'center' }}>
+                        <TextInput
+                          ref={manualLine1InputRef}
+                          style={[styles.textInput, { paddingRight: 32, marginBottom: 0 }]}
+                          value={manualLine1}
+                          onChangeText={setManualLine1}
+                          onEndEditing={() => setManualLine1(sanitizeVoiceStampInput(manualLine1, true))}
+                          placeholder="Đọc 1 lèo 13 số (tự chèn -)"
+                          placeholderTextColor="#64748b"
+                          keyboardType="default"
+                          autoCorrect={false}
+                          autoCapitalize="none"
+                          returnKeyType="next"
+                        />
+                        {!!manualLine1 && (
+                          <TouchableOpacity
+                            onPress={() => setManualLine1('')}
+                            style={{ position: 'absolute', right: 8, padding: 4 }}
+                          >
+                            <Ionicons name="close-circle" size={18} color="#94a3b8" />
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                      <TouchableOpacity
+                        onPress={() => handleToggleManualVoice('line1')}
+                        activeOpacity={0.8}
+                        style={{
+                          width: 44,
+                          height: 44,
+                          borderRadius: 12,
+                          backgroundColor: activeVoiceField === 'line1' ? '#dc2626' : '#0284c7',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Ionicons name={activeVoiceField === 'line1' ? 'stop' : 'mic'} size={20} color="#ffffff" />
+                      </TouchableOpacity>
+                    </View>
+                    {activeVoiceField === 'line1' && (
+                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#f87171', marginTop: 3 }}>
+                        🎙️ Đang nghe Dòng 1... (đọc 1 lèo các số)
+                      </Text>
+                    )}
+                    {!!cleanL1 && cleanL1 !== manualLine1 && (
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#fbbf24', marginTop: 2 }}>
+                        → Chuẩn hóa: {cleanL1}
+                      </Text>
+                    )}
+                    {(() => {
+                      const l1Sugs = suggestLine1Fixes(cleanL1, dictMap, [
+                        ...dailyStampHistory.map(h => ({ line1: h.line1, productTitle: h.productTitle })),
+                        ...historicalStampCorpus.line1List,
+                      ]);
+                      if (l1Sugs.length === 0) return null;
+                      return (
+                        <View
+                          style={{
+                            marginTop: 6,
+                            padding: 8,
+                            borderRadius: 10,
+                            backgroundColor: isDark ? 'rgba(136, 19, 55, 0.28)' : '#fff1f2',
+                            borderWidth: 1,
+                            borderColor: '#f43f5e',
+                            gap: 5,
+                          }}
+                        >
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#fda4af' : '#be123c' }}>
+                            ✨ Gợi ý sửa thiếu/sai số Dòng 1 (bấm để điền):
+                          </Text>
+                          {l1Sugs.map(sug => (
+                            <TouchableOpacity
+                              key={sug.value}
+                              onPress={() => {
+                                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                setManualLine1(sug.value);
+                              }}
+                              activeOpacity={0.8}
+                              style={{
+                                paddingHorizontal: 8,
+                                paddingVertical: 6,
+                                borderRadius: 8,
+                                backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                                borderWidth: 1,
+                                borderColor: isDark ? '#334155' : '#fecdd3',
+                              }}
+                            >
+                              <Text style={{ fontSize: 12, fontWeight: '900', letterSpacing: 0.4 }}>
+                                {sug.segments.map((seg, sIdx) => (
+                                  <Text
+                                    key={sIdx}
+                                    style={
+                                      seg.highlight
+                                        ? { color: '#ef4444', backgroundColor: isDark ? 'rgba(239,68,68,0.22)' : '#fee2e2', fontWeight: '900' }
+                                        : { color: isDark ? '#fbbf24' : '#b45309' }
+                                    }
+                                  >
+                                    {seg.text}
+                                  </Text>
+                                ))}
+                              </Text>
+                              <Text style={{ fontSize: 10, color: isDark ? '#94a3b8' : '#475569', marginTop: 1 }} numberOfLines={1}>
+                                {sug.summary}
+                              </Text>
+                            </TouchableOpacity>
+                          ))}
+                        </View>
+                      );
+                    })()}
+
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8, marginBottom: 4 }}>
+                      <Text style={[styles.inputLabel, { marginTop: 0, marginBottom: 0 }]}>Dòng 2 (16 số · Bấm Mic để đọc):</Text>
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: '800',
+                          color: l2Digits === 16 ? '#10b981' : '#94a3b8',
+                        }}
+                      >
+                        {l2Digits}/16 số
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <View style={{ flex: 1, position: 'relative', justifyContent: 'center' }}>
+                        <TextInput
+                          ref={manualLine2InputRef}
+                          style={[styles.textInput, { paddingRight: 32, marginBottom: 0 }]}
+                          value={manualLine2}
+                          onChangeText={setManualLine2}
+                          onEndEditing={() => setManualLine2(sanitizeVoiceStampInput(manualLine2, false))}
+                          placeholder="Đọc 1 lèo 16 số Dòng 2"
+                          placeholderTextColor="#64748b"
+                          keyboardType="default"
+                          autoCorrect={false}
+                          autoCapitalize="none"
+                          returnKeyType="next"
+                        />
+                        {!!manualLine2 && (
+                          <TouchableOpacity
+                            onPress={() => setManualLine2('')}
+                            style={{ position: 'absolute', right: 8, padding: 4 }}
+                          >
+                            <Ionicons name="close-circle" size={18} color="#94a3b8" />
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                      <TouchableOpacity
+                        onPress={() => handleToggleManualVoice('line2')}
+                        activeOpacity={0.8}
+                        style={{
+                          width: 44,
+                          height: 44,
+                          borderRadius: 12,
+                          backgroundColor: activeVoiceField === 'line2' ? '#dc2626' : '#059669',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Ionicons name={activeVoiceField === 'line2' ? 'stop' : 'mic'} size={20} color="#ffffff" />
+                      </TouchableOpacity>
+                    </View>
+                    {activeVoiceField === 'line2' && (
+                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#f87171', marginTop: 3 }}>
+                        🎙️ Đang nghe Dòng 2... (đọc 1 lèo 16 số)
+                      </Text>
+                    )}
+                    {!!cleanL2 && cleanL2 !== manualLine2 && (
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#34d399', marginTop: 2 }}>
+                        → Chuẩn hóa: {cleanL2}
+                      </Text>
+                    )}
+                    {(() => {
+                      const l2Sugs = suggestLine2Fixes(cleanL2, dictMap, [
+                        ...dailyStampHistory.map(h => h.line2),
+                        ...historicalStampCorpus.line2List,
+                      ]);
+                      const l2Errs = cleanL2.length >= 13 ? diagnoseLine2Errors(cleanL2, dictMap) : [];
+                      if (l2Sugs.length === 0 && l2Errs.length === 0) return null;
+                      return (
+                        <View
+                          style={{
+                            marginTop: 6,
+                            padding: 8,
+                            borderRadius: 10,
+                            backgroundColor: isDark ? 'rgba(136, 19, 55, 0.28)' : '#fff1f2',
+                            borderWidth: 1,
+                            borderColor: '#f43f5e',
+                            gap: 5,
+                          }}
+                        >
+                          {l2Errs.map((errMsg, eIdx) => (
+                            <Text key={eIdx} style={{ fontSize: 10.5, fontWeight: '800', color: '#ef4444' }}>
+                              ⚠️ {errMsg}
+                            </Text>
+                          ))}
+                          {l2Sugs.length > 0 && (
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#fda4af' : '#be123c' }}>
+                              ✨ Gợi ý đủ 16 số (chữ đỏ là số thiếu/khác — bấm để điền):
+                            </Text>
+                          )}
+                          {l2Sugs.map(sug => (
+                            <TouchableOpacity
+                              key={sug.value}
+                              onPress={() => {
+                                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                                setManualLine2(sug.value);
+                              }}
+                              activeOpacity={0.8}
+                              style={{
+                                paddingHorizontal: 8,
+                                paddingVertical: 6,
+                                borderRadius: 8,
+                                backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                                borderWidth: 1,
+                                borderColor: isDark ? '#334155' : '#fecdd3',
+                              }}
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                                <Text style={{ fontSize: 12, fontWeight: '900', letterSpacing: 0.4, flex: 1 }}>
+                                  {sug.segments.map((seg, sIdx) => (
+                                    <Text
+                                      key={sIdx}
+                                      style={
+                                        seg.highlight
+                                          ? { color: '#ef4444', backgroundColor: isDark ? 'rgba(239,68,68,0.25)' : '#fee2e2', fontWeight: '900' }
+                                          : { color: isDark ? '#34d399' : '#047857' }
+                                      }
+                                    >
+                                      {seg.text}
+                                    </Text>
+                                  ))}
+                                </Text>
+                                <Text
+                                  style={{
+                                    fontSize: 9,
+                                    fontWeight: '800',
+                                    color: isDark ? '#cbd5e1' : '#475569',
+                                    backgroundColor: isDark ? '#1e293b' : '#f1f5f9',
+                                    paddingHorizontal: 5,
+                                    paddingVertical: 1,
+                                    borderRadius: 4,
+                                  }}
+                                >
+                                  {sug.source === 'history' ? 'Lịch sử' : 'Quy tắc'}
+                                </Text>
+                              </View>
+                              <Text style={{ fontSize: 10, color: isDark ? '#94a3b8' : '#475569', marginTop: 2 }}>
+                                {sug.summary}
+                              </Text>
+                            </TouchableOpacity>
+                          ))}
+                        </View>
+                      );
+                    })()}
+
+                    {/* Live preview giải mã trong modal thủ công */}
+                    {(dec.product_name_full || dec.traceability_full) && (
+                      <View style={{ backgroundColor: isDark ? '#1e1b4b' : '#f0fdf4', padding: 10, borderRadius: 12, borderWidth: 1, borderColor: isDark ? '#4338ca' : '#86efac', marginVertical: 8 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 3 }}>
+                          <Text style={{ color: isDark ? '#a5b4fc' : '#15803d', fontSize: 9, fontWeight: '800' }}>XEM TRƯỚC GIẢI MÃ:</Text>
+                          {dec.is_special_12 && (
+                            <View style={{ backgroundColor: '#065f46', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, borderWidth: 1, borderColor: '#34d399' }}>
+                              <Text style={{ color: '#6ee7b7', fontSize: 8, fontWeight: '800' }}>⭐ NGOẠI LỆ 12 SỐ</Text>
+                            </View>
+                          )}
+                        </View>
+                        {dec.product_name_full && (
+                          <Text style={{ color: isDark ? '#f8fafc' : '#0f172a', fontSize: 12, fontWeight: '700', marginBottom: 2 }}>
+                            {dec.product_name_full}
+                          </Text>
+                        )}
+                        {dec.traceability_full && (
+                          <Text style={{ color: isDark ? '#cbd5e1' : '#475569', fontSize: 10 }}>
+                            {dec.traceability_full}
+                          </Text>
+                        )}
+                      </View>
+                    )}
+                  </>
                 );
               })()}
 
@@ -2087,7 +5119,32 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
               {/* HÀNG 1: STT PALLET & MỤC TIÊU SỐ THÙNG (SONG SONG) */}
               <View style={{ flexDirection: 'row', gap: 10 }}>
                 <View style={{ flex: 1.25 }}>
-                  <Text style={[styles.inputLabel, { marginTop: 0 }]}>Số STT Pallet *:</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <Text style={[styles.inputLabel, { marginTop: 0, marginBottom: 0 }]}>Số STT Pallet *:</Text>
+                    {(() => {
+                      const baseStt = (activePallet?.code || lastSavedStt || '').trim();
+                      const nextSuggestion = baseStt ? getNextSTT(baseStt) : '';
+                      if (!nextSuggestion || nextSuggestion === newPalletCode.trim().toUpperCase()) return null;
+                      return (
+                        <TouchableOpacity
+                          onPress={() => setNewPalletCode(nextSuggestion)}
+                          activeOpacity={0.7}
+                          style={{
+                            paddingHorizontal: 6,
+                            paddingVertical: 2,
+                            borderRadius: 6,
+                            backgroundColor: isDark ? 'rgba(245, 158, 11, 0.2)' : '#fef3c7',
+                            borderWidth: 1,
+                            borderColor: '#f59e0b',
+                          }}
+                        >
+                          <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#fbbf24' : '#b45309' }}>
+                            ⚡ +1 ({nextSuggestion})
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })()}
+                  </View>
                   <TextInput
                     style={[styles.textInput, { paddingVertical: 8, fontSize: 15, fontWeight: '700' }]}
                     value={newPalletCode}
@@ -2141,6 +5198,37 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                 <View style={{ flex: 1 }}>
                   <Text style={{ color: autoCompleteOnFull ? (isDark ? '#34d399' : '#047857') : (isDark ? '#e2e8f0' : '#0f172a'), fontSize: 12, fontWeight: '700' }}>
                     Tự động chốt khi quét đủ {newTargetQty || defaultTargetQty} thùng
+                  </Text>
+                </View>
+              </TouchableOpacity>
+
+              {/* HÀNG 2B: DẤU TÍCH LƯU THÔNG TIN CHO LẦN SAU & TỰ TĂNG STT +1 */}
+              <TouchableOpacity
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  marginBottom: 6,
+                  paddingVertical: 7,
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
+                  backgroundColor: rememberPalletInfo
+                    ? (isDark ? 'rgba(245, 158, 11, 0.14)' : '#fffbeb')
+                    : (isDark ? '#0f172a' : '#ffffff'),
+                  borderWidth: 1,
+                  borderColor: rememberPalletInfo ? '#f59e0b' : (isDark ? '#334155' : '#cbd5e1'),
+                }}
+                onPress={handleToggleRememberPalletInfo}
+                activeOpacity={0.7}
+              >
+                <Ionicons
+                  name={rememberPalletInfo ? "checkbox" : "square-outline"}
+                  size={20}
+                  color={rememberPalletInfo ? "#f59e0b" : (isDark ? "#94a3b8" : "#64748b")}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={{ color: rememberPalletInfo ? (isDark ? '#fbbf24' : '#b45309') : (isDark ? '#e2e8f0' : '#0f172a'), fontSize: 12, fontWeight: '700' }}>
+                    Lưu thông tin cho lần sau (tự tăng STT +1)
                   </Text>
                 </View>
               </TouchableOpacity>

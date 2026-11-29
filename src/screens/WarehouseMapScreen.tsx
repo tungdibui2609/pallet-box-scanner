@@ -35,6 +35,20 @@ import {
 import { matchPalletSearch, calculateSearchScore, matchSearch, normalizeSearchString } from '../utils/searchUtils';
 import { formatMaterialZoneList } from '../utils/provinces';
 import { formatDateVN, formatDateShortVN } from '../utils/dateUtils';
+import {
+  getCachedPositionNotes,
+  saveCachedPositionNotes,
+  fetchPositionNotesFromServer,
+  updatePositionNoteOnServer,
+} from '../services/positionNotesService';
+
+const QUICK_POSITION_NOTES_ANDROID = [
+  'Chừa lối đi',
+  'Quạt gió / dàn lạnh',
+  'Kệ hư / chờ sửa',
+  'Để pallet rỗng',
+  'Chờ nhập hàng',
+];
 
 export type DateFilterType = 'packaging_date' | 'peeling_date' | 'raw_material_date' | 'inbound_date';
 
@@ -2199,6 +2213,65 @@ export default function WarehouseMapScreen({
   // Modal detail
   const [selectedPosDetail, setSelectedPosDetail] = useState<PositionItem | null>(null);
   const [modalLotItemsMap, setModalLotItemsMap] = useState<Record<string, any[]>>({});
+
+  // Ghi chú vị trí trống (đồng bộ với systems.modules.position_notes)
+  const [positionNotes, setPositionNotes] = useState<Record<string, string>>({});
+  const [modalNoteInput, setModalNoteInput] = useState<string>('');
+  const [savingPosNote, setSavingPosNote] = useState<boolean>(false);
+
+  const loadPositionNotes = useCallback(async () => {
+    const cached = await getCachedPositionNotes('KHO_DONG_LANH');
+    if (Object.keys(cached).length > 0) {
+      setPositionNotes(cached);
+    }
+    const fresh = await fetchPositionNotesFromServer('KHO_DONG_LANH');
+    if (fresh) {
+      setPositionNotes(fresh);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadPositionNotes();
+  }, [loadPositionNotes]);
+
+  useEffect(() => {
+    if (selectedPosDetail && !selectedPosDetail.lot_id) {
+      setModalNoteInput(positionNotes[selectedPosDetail.id] || '');
+    } else {
+      setModalNoteInput('');
+    }
+  }, [selectedPosDetail?.id, selectedPosDetail?.lot_id, positionNotes]);
+
+  const handleSavePositionNoteAndroid = useCallback(async (posId: string, note: string) => {
+    const trimmed = note.trim();
+    setSavingPosNote(true);
+    try {
+      setPositionNotes(prev => {
+        const next = { ...prev };
+        if (trimmed) next[posId] = trimmed;
+        else delete next[posId];
+        saveCachedPositionNotes(next, 'KHO_DONG_LANH').catch(() => {});
+        return next;
+      });
+
+      const res = await updatePositionNoteOnServer([posId], trimmed, 'KHO_DONG_LANH');
+      if (res.success) {
+        if (res.notes) setPositionNotes(res.notes);
+        setToastMsg({
+          text: trimmed ? '📝 Đã lưu ghi chú vị trí' : '🗑️ Đã xóa ghi chú vị trí',
+          type: 'success',
+        });
+      } else {
+        setToastMsg({
+          text: `⚠️ Lưu tạm trên máy (${res.error || 'ngoại tuyến'})`,
+          type: 'warning',
+        });
+      }
+      setTimeout(() => setToastMsg(null), 2800);
+    } finally {
+      setSavingPosNote(false);
+    }
+  }, []);
 
   // Tự động tải danh sách từng dòng sản phẩm kèm số lượng thực tế từ Supabase khi mở modal xem chi tiết
   const modalLotItemsRef = React.useRef(modalLotItemsMap);
@@ -5507,6 +5580,10 @@ export default function WarehouseMapScreen({
                             <View style={styles.hallSttBadge}>
                               <Text style={styles.hallSttBadgeText}>#{pos.stt || 'LOT'}</Text>
                             </View>
+                          ) : positionNotes[pos.id] ? (
+                            <View style={[styles.hallEmptyBadge, { backgroundColor: 'rgba(14, 165, 233, 0.2)', borderColor: 'rgba(56, 189, 248, 0.5)', borderWidth: 1 }]}>
+                              <Text style={[styles.hallEmptyBadgeText, { color: '#38bdf8' }]}>GHI CHÚ</Text>
+                            </View>
                           ) : (
                             <View style={styles.hallEmptyBadge}>
                               <Text style={styles.hallEmptyBadgeText}>TRỐNG</Text>
@@ -5516,6 +5593,12 @@ export default function WarehouseMapScreen({
 
                         {isOccupied ? (
                           renderPositionCardBody(pos)
+                        ) : positionNotes[pos.id] ? (
+                          <View style={[styles.hallEmptyPlaceholder, { backgroundColor: 'rgba(14, 165, 233, 0.14)', borderRadius: 8, paddingHorizontal: 6, paddingVertical: 4, borderWidth: 1, borderColor: 'rgba(56, 189, 248, 0.35)' }]}>
+                            <Text style={{ color: '#38bdf8', fontSize: 10, fontWeight: '700' }} numberOfLines={2}>
+                              📝 {positionNotes[pos.id]}
+                            </Text>
+                          </View>
                         ) : (
                           <View style={styles.hallEmptyPlaceholder}>
                             <Text style={styles.hallEmptyPlaceholderText}>+ Vị trí trống</Text>
@@ -5778,6 +5861,10 @@ export default function WarehouseMapScreen({
                                               {pos.stt ? `#${pos.stt}` : 'LOT'}
                                             </Text>
                                           </View>
+                                        ) : positionNotes[pos.id] ? (
+                                          <View style={[styles.posEmptyBadge, { backgroundColor: 'rgba(14, 165, 233, 0.2)', borderColor: 'rgba(56, 189, 248, 0.5)', borderWidth: 1 }]}>
+                                            <Text style={[styles.posEmptyBadgeText, { color: '#38bdf8' }]}>GHI CHÚ</Text>
+                                          </View>
                                         ) : (
                                           <View style={styles.posEmptyBadge}>
                                             <Text style={styles.posEmptyBadgeText}>TRỐNG</Text>
@@ -5787,6 +5874,12 @@ export default function WarehouseMapScreen({
 
                                       {isOccupied ? (
                                         renderPositionCardBody(pos)
+                                      ) : positionNotes[pos.id] ? (
+                                        <View style={[styles.emptySlotHint, { backgroundColor: 'rgba(14, 165, 233, 0.14)', borderRadius: 6, paddingHorizontal: 5, paddingVertical: 3, borderWidth: 1, borderColor: 'rgba(56, 189, 248, 0.35)' }]}>
+                                          <Text style={{ color: '#38bdf8', fontSize: 9.5, fontWeight: '700' }} numberOfLines={2}>
+                                            📝 {positionNotes[pos.id]}
+                                          </Text>
+                                        </View>
                                       ) : (
                                         <View style={styles.emptySlotHint}>
                                           <Text style={styles.emptySlotHintText}>+ Trống</Text>
@@ -5849,6 +5942,10 @@ export default function WarehouseMapScreen({
                                   {pos.stt ? `#${pos.stt}` : 'LOT'}
                                 </Text>
                               </View>
+                            ) : positionNotes[pos.id] ? (
+                              <View style={[styles.posEmptyBadge, { backgroundColor: 'rgba(14, 165, 233, 0.2)', borderColor: 'rgba(56, 189, 248, 0.5)', borderWidth: 1 }]}>
+                                <Text style={[styles.posEmptyBadgeText, { color: '#38bdf8' }]}>GHI CHÚ</Text>
+                              </View>
                             ) : (
                               <View style={styles.posEmptyBadge}>
                                 <Text style={styles.posEmptyBadgeText}>TRỐNG</Text>
@@ -5858,6 +5955,12 @@ export default function WarehouseMapScreen({
 
                           {isOccupied ? (
                             renderPositionCardBody(pos)
+                          ) : positionNotes[pos.id] ? (
+                            <View style={[styles.emptySlotHint, { backgroundColor: 'rgba(14, 165, 233, 0.14)', borderRadius: 6, paddingHorizontal: 5, paddingVertical: 3, borderWidth: 1, borderColor: 'rgba(56, 189, 248, 0.35)' }]}>
+                              <Text style={{ color: '#38bdf8', fontSize: 9.5, fontWeight: '700' }} numberOfLines={2}>
+                                📝 {positionNotes[pos.id]}
+                              </Text>
+                            </View>
                           ) : (
                             <View style={styles.emptySlotHint}>
                               <Text style={styles.emptySlotHintText}>+ Sẵn sàng xếp hàng</Text>
@@ -5914,11 +6017,125 @@ export default function WarehouseMapScreen({
                   )}
                 </View>
               ) : (
-                <View style={styles.statusEmptyBanner}>
-                  <Ionicons name="checkmark-circle" size={18} color="#34d399" />
-                  <Text style={{ color: '#6ee7b7', fontSize: 12, fontWeight: '700' }}>
-                    Vị trí hiện đang TRỐNG · Sẵn sàng để xếp Pallet mới
-                  </Text>
+                <View style={{ gap: 10 }}>
+                  <View style={styles.statusEmptyBanner}>
+                    <Ionicons name="checkmark-circle" size={18} color="#34d399" />
+                    <Text style={{ color: '#6ee7b7', fontSize: 12, fontWeight: '700', flex: 1 }}>
+                      Vị trí hiện đang TRỐNG · Sẵn sàng để xếp Pallet mới
+                    </Text>
+                  </View>
+
+                  <View
+                    style={{
+                      padding: 12,
+                      borderRadius: 12,
+                      backgroundColor: 'rgba(14, 165, 233, 0.1)',
+                      borderWidth: 1,
+                      borderColor: 'rgba(56, 189, 248, 0.4)',
+                      gap: 10,
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Ionicons name="document-text-outline" size={15} color="#38bdf8" />
+                        <Text style={{ color: '#7dd3fc', fontSize: 11, fontWeight: '800' }}>
+                          GHI CHÚ VỊ TRÍ TRỐNG
+                        </Text>
+                      </View>
+                      {!!positionNotes[selectedPosDetail.id] && (
+                        <TouchableOpacity
+                          disabled={savingPosNote}
+                          onPress={() => {
+                            setModalNoteInput('');
+                            handleSavePositionNoteAndroid(selectedPosDetail.id, '');
+                          }}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 8,
+                            backgroundColor: 'rgba(244, 63, 94, 0.15)',
+                            borderWidth: 1,
+                            borderColor: 'rgba(244, 63, 94, 0.4)',
+                          }}
+                        >
+                          <Ionicons name="trash-outline" size={12} color="#fda4af" />
+                          <Text style={{ color: '#fda4af', fontSize: 10, fontWeight: '700' }}>Xóa</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+
+                    <TextInput
+                      value={modalNoteInput}
+                      onChangeText={setModalNoteInput}
+                      multiline
+                      numberOfLines={2}
+                      placeholder="Nhập ghi chú cho ô trống (VD: Chừa lối đi, Kệ hư, Quạt dàn lạnh...)"
+                      placeholderTextColor="#64748b"
+                      style={{
+                        backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                        color: isDark ? '#f8fafc' : '#0f172a',
+                        borderWidth: 1,
+                        borderColor: isDark ? '#334155' : '#cbd5e1',
+                        borderRadius: 10,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 12,
+                        minHeight: 54,
+                        textAlignVertical: 'top',
+                      }}
+                    />
+
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                      {QUICK_POSITION_NOTES_ANDROID.map(chip => (
+                        <TouchableOpacity
+                          key={chip}
+                          onPress={() => {
+                            setModalNoteInput(prev => {
+                              const t = prev.trim();
+                              if (!t) return chip;
+                              if (t.includes(chip)) return t;
+                              return `${t}; ${chip}`;
+                            });
+                          }}
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            borderRadius: 8,
+                            backgroundColor: isDark ? '#1e293b' : '#e2e8f0',
+                            borderWidth: 1,
+                            borderColor: isDark ? '#334155' : '#cbd5e1',
+                          }}
+                        >
+                          <Text style={{ color: isDark ? '#cbd5e1' : '#334155', fontSize: 10, fontWeight: '600' }}>
+                            + {chip}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+
+                    <TouchableOpacity
+                      disabled={savingPosNote || modalNoteInput.trim() === (positionNotes[selectedPosDetail.id] || '').trim()}
+                      onPress={() => handleSavePositionNoteAndroid(selectedPosDetail.id, modalNoteInput)}
+                      style={{
+                        backgroundColor: '#38bdf8',
+                        opacity: savingPosNote || modalNoteInput.trim() === (positionNotes[selectedPosDetail.id] || '').trim() ? 0.45 : 1,
+                        paddingVertical: 9,
+                        borderRadius: 10,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                      }}
+                    >
+                      <Ionicons name="checkmark-circle" size={15} color="#0f172a" />
+                      <Text style={{ color: '#0f172a', fontSize: 12, fontWeight: '800' }}>
+                        {savingPosNote ? 'Đang lưu...' : 'Lưu ghi chú vị trí'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
                 </View>
               )}
 
