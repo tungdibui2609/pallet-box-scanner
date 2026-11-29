@@ -1682,8 +1682,9 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                 >
                   <Ionicons name="briefcase-outline" size={16} color="rgba(255,255,255,0.9)" style={{ marginRight: 8 }} />
                   <View style={{ flex: 1 }}>
-                    <Text style={styles.jobLabel}>
+                    <Text style={styles.jobLabel} numberOfLines={1}>
                       Công việc {openShifts.length > 1 ? `(${openShifts.length} đang mở)` : ''}
+                      {selectedShift?.simple_plan_name ? ` • KHSX: ${selectedShift.simple_plan_name}` : ''}
                     </Text>
                     <Text style={styles.jobTitle} numberOfLines={1}>
                       {currentJobName}
@@ -1764,9 +1765,28 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                       style={[styles.dropdownItem, isCur && styles.dropdownItemActive]}
                     >
                       <View style={[styles.dot, isCur ? { backgroundColor: '#4f46e5' } : { backgroundColor: '#10b981' }]} />
-                      <Text style={[styles.dropdownItemText, isCur && { color: '#4338ca', fontWeight: '800' }]} numberOfLines={1}>
-                        {name}
-                      </Text>
+                      <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                        <Text style={[styles.dropdownItemText, { flex: 0 }, isCur && { color: '#4338ca', fontWeight: '800' }]} numberOfLines={1}>
+                          {name}
+                        </Text>
+                        {!!s.simple_plan_name && (
+                          <View
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 2,
+                              borderRadius: 6,
+                              backgroundColor: '#fff7ed',
+                              borderWidth: 1,
+                              borderColor: '#fed7aa',
+                              maxWidth: 140,
+                            }}
+                          >
+                            <Text style={{ fontSize: 10, fontWeight: '700', color: '#c2410c' }} numberOfLines={1}>
+                              {s.simple_plan_name}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
                       {isCur && <Ionicons name="checkmark" size={16} color="#4f46e5" />}
                     </TouchableOpacity>
                   );

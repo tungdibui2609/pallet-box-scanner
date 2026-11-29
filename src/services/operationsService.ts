@@ -84,6 +84,8 @@ export interface DeliveryShift {
   closed_by_name?: string | null;
   closed_at?: string | null;
   notes?: string | null;
+  simple_plan_id?: string | null;
+  simple_plan_name?: string | null;
   summary_data?: {
     job_name?: string;
     job_notes?: string | null;
@@ -372,6 +374,31 @@ async function setCachedSubShifts(shiftId: string, subShifts: SubShift[]): Promi
 }
 
 // 1. Tải danh sách công việc đang mở (Status: 'open') - Offline-First
+async function attachSimplePlanNames(supabase: any, shifts: DeliveryShift[]): Promise<DeliveryShift[]> {
+  const planIds = Array.from(
+    new Set(shifts.map(s => s.simple_plan_id).filter((id): id is string => Boolean(id)))
+  );
+  if (planIds.length === 0) return shifts;
+  try {
+    const { data, error } = await withNetworkTimeout(
+      supabase.from('simple_production_plans').select('id, name').in('id', planIds),
+      1500
+    ) as any;
+    if (error || !Array.isArray(data)) return shifts;
+    const map: Record<string, string> = {};
+    for (const p of data) {
+      if (p?.id && p?.name) map[p.id] = p.name;
+    }
+    return shifts.map(s =>
+      s.simple_plan_id && map[s.simple_plan_id]
+        ? { ...s, simple_plan_name: map[s.simple_plan_id] }
+        : s
+    );
+  } catch {
+    return shifts;
+  }
+}
+
 export async function getOpenShifts(): Promise<DeliveryShift[]> {
   const baseSys = await getCurrentSystemCode();
   const shiftSys = getShiftSystemCode(baseSys);
@@ -402,9 +429,13 @@ export async function getOpenShifts(): Promise<DeliveryShift[]> {
       );
 
       const hiddenShifts = await reconcileHiddenIds('shifts', 'delivery_shifts');
+      const remoteVisible = await attachSimplePlanNames(
+        supabase,
+        data.filter(s => !offlineClosedShiftIds.has(s.id) && !hiddenShifts.has(s.id))
+      );
       const merged = [
         ...offlineCreatedShifts,
-        ...data.filter(s => !offlineClosedShiftIds.has(s.id) && !hiddenShifts.has(s.id)),
+        ...remoteVisible,
       ];
 
       await setCachedOpenShifts(merged);
@@ -440,7 +471,10 @@ export async function getPastShifts(limit = 50): Promise<DeliveryShift[]> {
 
     if (!error && Array.isArray(data)) {
       const hiddenShifts = await reconcileHiddenIds('shifts', 'delivery_shifts');
-      const visible = data.filter(s => !hiddenShifts.has(s.id));
+      const visible = await attachSimplePlanNames(
+        supabase,
+        data.filter(s => !hiddenShifts.has(s.id))
+      );
       await setCachedPastShifts(visible);
       return visible;
     }
