@@ -312,7 +312,12 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     extraId: null,
   });
   const [activeSuggestInputKey, setActiveSuggestInputKey] = useState<string | null>(null);
-  const [pureProofPhotoUri, setPureProofPhotoUri] = useState<string | null>(null);
+  const [pureProofPhotoUris, setPureProofPhotoUris] = useState<string[]>([]);
+  const [isPureBurstCameraVisible, setIsPureBurstCameraVisible] = useState(false);
+  const [burstFlash, setBurstFlash] = useState<'off' | 'on'>('off');
+  const [burstCapturing, setBurstCapturing] = useState(false);
+  const [burstBlink, setBurstBlink] = useState(false);
+  const burstCameraRef = useRef<CameraView | null>(null);
   const [lastManualLine1, setLastManualLine1] = useState('');
   const [manualWeight, setManualWeight] = useState('20');
   const [manualCount, setManualCount] = useState('1');
@@ -2036,26 +2041,37 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     }
   }, [stampPureVoiceMode, activePallet?.id, activePallet?.target_qty, boxes.length, defaultTargetQty]);
 
-  const handleCapturePureProofPhoto = async () => {
-    try {
-      stopManualSpeech();
-      Keyboard.dismiss();
-      const camPerm = await ImagePicker.requestCameraPermissionsAsync();
-      if (!camPerm.granted) {
-        Alert.alert('Thiếu quyền Camera', 'Vui lòng cấp quyền Camera để chụp ảnh đối soát đính kèm vào LOT.');
+  const handleOpenPureBurstCamera = async () => {
+    stopManualSpeech();
+    Keyboard.dismiss();
+    if (!permission?.granted) {
+      const granted = await requestPermission();
+      if (!granted?.granted) {
+        Alert.alert('Thiếu quyền Camera', 'Vui lòng cấp quyền Camera để chụp nhanh ảnh đối soát.');
         return;
       }
-      const res = await ImagePicker.launchCameraAsync({
-        mediaTypes: ['images'],
+    }
+    setIsPureBurstCameraVisible(true);
+  };
+
+  const handleBurstShutter = async () => {
+    if (!burstCameraRef.current || burstCapturing) return;
+    setBurstCapturing(true);
+    try {
+      const pic = await burstCameraRef.current.takePictureAsync({
         quality: 0.72,
-        allowsEditing: false,
+        skipProcessing: false,
       });
-      if (!res.canceled && res.assets?.[0]?.uri) {
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        setPureProofPhotoUri(res.assets[0].uri);
+      if (pic?.uri) {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        setBurstBlink(true);
+        setTimeout(() => setBurstBlink(false), 110);
+        setPureProofPhotoUris(prev => [...prev, pic.uri]);
       }
     } catch (err: any) {
-      Alert.alert('Lỗi chụp ảnh', err?.message || 'Không thể mở camera để chụp ảnh đối soát.');
+      console.warn('[PureBurstCamera] Lỗi chụp nhanh:', err);
+    } finally {
+      setBurstCapturing(false);
     }
   };
 
@@ -2091,7 +2107,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
       }
 
       const w = parseFloat(manualWeight) || 20;
-      const capturedProofPhotoUri = pureProofPhotoUri;
+      const capturedProofUris = [...pureProofPhotoUris];
       const createdBoxIds: string[] = [];
       let totalAdded = 0;
       let firstCleanL1 = '';
@@ -2101,13 +2117,21 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
         if (!firstCleanL1 && b.line1) firstCleanL1 = b.line1;
         if (!firstCleanL2 && b.line2) firstCleanL2 = b.line2;
         const dec = decodeStamp(b.line1, b.line2, currentDict, currentFmt);
+        const rawTextPayload =
+          capturedProofUris.length > 0
+            ? JSON.stringify({
+                line1: b.line1,
+                line2: b.line2,
+                proof_images: capturedProofUris,
+              })
+            : `${b.line1}\n${b.line2}`;
         const stampData: ParsedStampData = {
           stamp_line1: b.line1,
           stamp_line2: b.line2,
-          raw_text: `${b.line1}\n${b.line2}`,
+          raw_text: rawTextPayload,
           detected_lines: [b.line1, b.line2].filter(Boolean),
           decoded: dec,
-          photoUri: capturedProofPhotoUri || undefined,
+          photoUri: capturedProofUris[0] || undefined,
         };
 
         if (b.line1) {
@@ -2146,28 +2170,53 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
       const palletNotes = activePallet.notes || null;
       const newTotal = boxes.length + totalAdded;
 
-      // Nếu có chụp ảnh đối soát: đẩy lên Google Drive CON_DAU hoàn toàn trong nền (0ms delay), offline vẫn giữ file local để tự đẩy khi sync LOT
-      if (capturedProofPhotoUri && createdBoxIds.length > 0) {
-        uploadMobileStampImageToGoogleDrive(capturedProofPhotoUri, completedCode)
-          .then(async upRes => {
-            const remoteUrl = upRes.viewUrl || upRes.imageUrl || null;
-            if (upRes.success && (upRes.fileId || remoteUrl)) {
+      // Nếu có chụp ảnh đối soát (1 hoặc nhiều tấm): đẩy TẤT CẢ lên Google Drive CON_DAU hoàn toàn trong nền (0ms delay)
+      if (capturedProofUris.length > 0 && createdBoxIds.length > 0) {
+        void (async () => {
+          try {
+            const uploadedMap = new Map<string, { fileId: string | null; remoteUrl: string | null }>();
+            for (let i = 0; i < capturedProofUris.length; i++) {
+              const uri = capturedProofUris[i];
+              const suffix = capturedProofUris.length > 1 ? `${completedCode}_${i + 1}` : completedCode;
+              const upRes = await uploadMobileStampImageToGoogleDrive(uri, suffix);
+              const remoteUrl = upRes.viewUrl || upRes.imageUrl || null;
+              if (upRes.success && (upRes.fileId || remoteUrl)) {
+                uploadedMap.set(uri, { fileId: upRes.fileId || null, remoteUrl });
+              }
+            }
+            if (uploadedMap.size > 0) {
               const db = await getDb();
+              const resolvedProofs = capturedProofUris.map(u => uploadedMap.get(u)?.remoteUrl || u);
+              const firstInfo = uploadedMap.get(capturedProofUris[0]) || Array.from(uploadedMap.values())[0];
               for (const bxId of createdBoxIds) {
+                const bxRow = await db.getFirstAsync<{ raw_text: string | null }>(
+                  `SELECT raw_text FROM boxes WHERE id = ?`,
+                  [bxId]
+                );
+                let nextRaw = bxRow?.raw_text || null;
+                if (nextRaw && nextRaw.startsWith('{')) {
+                  try {
+                    const p = JSON.parse(nextRaw);
+                    p.proof_images = resolvedProofs;
+                    nextRaw = JSON.stringify(p);
+                  } catch {}
+                }
                 await db.runAsync(
-                  `UPDATE boxes SET drive_file_id = ?, drive_view_url = ?, stamp_image_url = ? WHERE id = ?`,
-                  [upRes.fileId || null, remoteUrl, remoteUrl, bxId]
+                  `UPDATE boxes SET drive_file_id = ?, drive_view_url = ?, stamp_image_url = ?, raw_text = ? WHERE id = ?`,
+                  [firstInfo?.fileId || null, firstInfo?.remoteUrl || null, firstInfo?.remoteUrl || null, nextRaw, bxId]
                 );
               }
             }
-          })
-          .catch(e => console.warn('[PureVoiceProof] Tải ảnh đối soát ngầm:', e));
+          } catch (e) {
+            console.warn('[PureVoiceProof] Tải nhiều ảnh đối soát ngầm:', e);
+          }
+        })();
       }
 
       // Giữ lại luôn dãy số Dòng 1 & Dòng 2 của lần quét trước để bấm lưu Pallet kế tiếp siêu tốc, xóa ảnh đối soát cũ
       setManualLine1(pinPureLine1 ? firstCleanL1 : '');
       setManualLine2(firstCleanL2);
-      setPureProofPhotoUri(null);
+      setPureProofPhotoUris([]);
       setExtraLine1Rows([]);
       setExtraLine2Rows([]);
       setFocusedRowTarget({ group: 'line1', extraId: null });
@@ -3736,63 +3785,295 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                         />
                       </View>
 
-                      {pureProofPhotoUri && (
+                      {pureProofPhotoUris.length > 0 && (
                         <View
                           style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 8,
-                            padding: 6,
+                            padding: 7,
                             borderRadius: 10,
                             backgroundColor: isDark ? 'rgba(16, 185, 129, 0.12)' : '#ecfdf5',
                             borderWidth: 1,
                             borderColor: isDark ? 'rgba(16, 185, 129, 0.4)' : '#6ee7b7',
+                            gap: 6,
                           }}
                         >
-                          <Image
-                            source={{ uri: pureProofPhotoUri }}
-                            style={{ width: 38, height: 38, borderRadius: 7, backgroundColor: '#0f172a' }}
-                          />
-                          <View style={{ flex: 1 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                             <Text style={{ fontSize: 11, fontWeight: '800', color: isDark ? '#34d399' : '#047857' }}>
-                              📷 Đã đính kèm ảnh đối soát
+                              📷 Đã chụp {pureProofPhotoUris.length} ảnh đối soát (đồng bộ tất cả vào LOT)
                             </Text>
-                            <Text style={{ fontSize: 9.5, color: isDark ? '#94a3b8' : '#64748b' }}>
-                              Tự động đồng bộ vào LOT để Server kiểm tra chéo
-                            </Text>
+                            <TouchableOpacity onPress={() => setPureProofPhotoUris([])}>
+                              <Text style={{ fontSize: 10, fontWeight: '800', color: '#ef4444' }}>Xóa hết</Text>
+                            </TouchableOpacity>
                           </View>
-                          <TouchableOpacity
-                            onPress={() => setPureProofPhotoUri(null)}
-                            style={{ padding: 4 }}
-                          >
-                            <Ionicons name="close-circle" size={18} color="#ef4444" />
-                          </TouchableOpacity>
+                          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                            {pureProofPhotoUris.map((uri, pIdx) => (
+                              <View key={`${uri}-${pIdx}`} style={{ position: 'relative' }}>
+                                <Image
+                                  source={{ uri }}
+                                  style={{ width: 46, height: 46, borderRadius: 8, backgroundColor: '#0f172a' }}
+                                />
+                                <TouchableOpacity
+                                  onPress={() => setPureProofPhotoUris(prev => prev.filter((_, i) => i !== pIdx))}
+                                  style={{
+                                    position: 'absolute',
+                                    top: -4,
+                                    right: -4,
+                                    width: 18,
+                                    height: 18,
+                                    borderRadius: 9,
+                                    backgroundColor: '#dc2626',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  }}
+                                >
+                                  <Ionicons name="close" size={12} color="#ffffff" />
+                                </TouchableOpacity>
+                              </View>
+                            ))}
+                            <TouchableOpacity
+                              onPress={handleOpenPureBurstCamera}
+                              style={{
+                                width: 46,
+                                height: 46,
+                                borderRadius: 8,
+                                borderWidth: 1.5,
+                                borderStyle: 'dashed',
+                                borderColor: '#10b981',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                backgroundColor: isDark ? '#0f172a' : '#ffffff',
+                              }}
+                            >
+                              <Ionicons name="add" size={20} color="#10b981" />
+                            </TouchableOpacity>
+                          </ScrollView>
                         </View>
                       )}
 
                       <View style={{ flexDirection: 'row', gap: 8 }}>
                         <TouchableOpacity
-                          onPress={handleCapturePureProofPhoto}
+                          onPress={handleOpenPureBurstCamera}
                           activeOpacity={0.85}
                           style={{
                             width: 50,
                             height: 50,
                             borderRadius: 14,
-                            backgroundColor: pureProofPhotoUri
+                            backgroundColor: pureProofPhotoUris.length > 0
                               ? (isDark ? 'rgba(16, 185, 129, 0.22)' : '#d1fae5')
                               : (isDark ? '#1e293b' : '#f1f5f9'),
                             borderWidth: 1.5,
-                            borderColor: pureProofPhotoUri ? '#10b981' : (isDark ? '#475569' : '#cbd5e1'),
+                            borderColor: pureProofPhotoUris.length > 0 ? '#10b981' : (isDark ? '#475569' : '#cbd5e1'),
                             alignItems: 'center',
                             justifyContent: 'center',
+                            position: 'relative',
                           }}
                         >
                           <Ionicons
-                            name={pureProofPhotoUri ? 'camera' : 'camera-outline'}
+                            name={pureProofPhotoUris.length > 0 ? 'camera' : 'camera-outline'}
                             size={22}
-                            color={pureProofPhotoUri ? '#10b981' : (isDark ? '#cbd5e1' : '#334155')}
+                            color={pureProofPhotoUris.length > 0 ? '#10b981' : (isDark ? '#cbd5e1' : '#334155')}
                           />
+                          {pureProofPhotoUris.length > 0 && (
+                            <View
+                              style={{
+                                position: 'absolute',
+                                top: -5,
+                                right: -5,
+                                minWidth: 19,
+                                height: 19,
+                                paddingHorizontal: 4,
+                                borderRadius: 10,
+                                backgroundColor: '#10b981',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <Text style={{ color: '#0f172a', fontSize: 10, fontWeight: '900' }}>
+                                {pureProofPhotoUris.length}
+                              </Text>
+                            </View>
+                          )}
                         </TouchableOpacity>
+
+                        {/* FULL-SCREEN MODAL CHỤP NHANH LIÊN TIẾP (GIỐNG CHẾ ĐỘ CHỤP NHANH BÊN SỐ LIỆU) */}
+                        <Modal
+                          visible={isPureBurstCameraVisible}
+                          animationType="fade"
+                          statusBarTranslucent
+                          onRequestClose={() => setIsPureBurstCameraVisible(false)}
+                        >
+                          <View style={{ flex: 1, backgroundColor: '#000000' }}>
+                            <CameraView
+                              ref={burstCameraRef}
+                              style={StyleSheet.absoluteFill}
+                              facing="back"
+                              flash={burstFlash}
+                            />
+                            {burstBlink && (
+                              <View
+                                style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(255,255,255,0.65)' }]}
+                                pointerEvents="none"
+                              />
+                            )}
+
+                            {/* Top bar */}
+                            <View
+                              style={{
+                                position: 'absolute',
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                paddingTop: Platform.OS === 'android' ? 40 : 54,
+                                paddingHorizontal: 14,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                              }}
+                            >
+                              <TouchableOpacity
+                                onPress={() => setIsPureBurstCameraVisible(false)}
+                                style={{
+                                  width: 40,
+                                  height: 40,
+                                  borderRadius: 20,
+                                  backgroundColor: 'rgba(15,23,42,0.75)',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                <Ionicons name="close" size={22} color="#ffffff" />
+                              </TouchableOpacity>
+
+                              <View
+                                style={{
+                                  paddingHorizontal: 12,
+                                  paddingVertical: 6,
+                                  borderRadius: 999,
+                                  backgroundColor: 'rgba(15,23,42,0.82)',
+                                  borderWidth: 1,
+                                  borderColor: 'rgba(16,185,129,0.55)',
+                                }}
+                              >
+                                <Text style={{ color: '#ffffff', fontSize: 12, fontWeight: '900' }}>
+                                  CHỤP NHANH {activePallet?.code || ''}{pureProofPhotoUris.length > 0 ? ` • ${pureProofPhotoUris.length} ảnh` : ''}
+                                </Text>
+                              </View>
+
+                              <TouchableOpacity
+                                onPress={() => setBurstFlash(f => (f === 'off' ? 'on' : 'off'))}
+                                style={{
+                                  width: 40,
+                                  height: 40,
+                                  borderRadius: 20,
+                                  backgroundColor: burstFlash === 'on' ? '#fbbf24' : 'rgba(15,23,42,0.75)',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                }}
+                              >
+                                <Ionicons
+                                  name={burstFlash === 'on' ? 'flash' : 'flash-off'}
+                                  size={20}
+                                  color={burstFlash === 'on' ? '#0f172a' : '#ffffff'}
+                                />
+                              </TouchableOpacity>
+                            </View>
+
+                            {/* Bottom controls: Dải ảnh + Nút chụp tròn lớn + Nút Xong */}
+                            <View
+                              style={{
+                                position: 'absolute',
+                                bottom: 0,
+                                left: 0,
+                                right: 0,
+                                paddingBottom: Platform.OS === 'android' ? 32 : 40,
+                                paddingTop: 12,
+                                paddingHorizontal: 16,
+                                backgroundColor: 'rgba(2,6,23,0.72)',
+                                gap: 12,
+                              }}
+                            >
+                              {pureProofPhotoUris.length > 0 && (
+                                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+                                  {pureProofPhotoUris.map((uri, idx) => (
+                                    <View key={`${uri}-${idx}`} style={{ position: 'relative' }}>
+                                      <Image
+                                        source={{ uri }}
+                                        style={{ width: 50, height: 50, borderRadius: 8, borderWidth: 1.5, borderColor: '#10b981' }}
+                                      />
+                                      <TouchableOpacity
+                                        onPress={() => setPureProofPhotoUris(prev => prev.filter((_, i) => i !== idx))}
+                                        style={{
+                                          position: 'absolute',
+                                          top: -4,
+                                          right: -4,
+                                          width: 18,
+                                          height: 18,
+                                          borderRadius: 9,
+                                          backgroundColor: '#dc2626',
+                                          alignItems: 'center',
+                                          justifyContent: 'center',
+                                        }}
+                                      >
+                                        <Ionicons name="close" size={11} color="#ffffff" />
+                                      </TouchableOpacity>
+                                    </View>
+                                  ))}
+                                </ScrollView>
+                              )}
+
+                              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                                <View style={{ width: 84 }}>
+                                  <Text style={{ color: '#cbd5e1', fontSize: 11, fontWeight: '700' }}>
+                                    Bấm liên tiếp
+                                  </Text>
+                                  <Text style={{ color: '#94a3b8', fontSize: 10 }}>
+                                    Chụp nhiều góc
+                                  </Text>
+                                </View>
+
+                                <TouchableOpacity
+                                  onPress={handleBurstShutter}
+                                  disabled={burstCapturing}
+                                  activeOpacity={0.8}
+                                  style={{
+                                    width: 72,
+                                    height: 72,
+                                    borderRadius: 36,
+                                    borderWidth: 4,
+                                    borderColor: '#ffffff',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  }}
+                                >
+                                  <View
+                                    style={{
+                                      width: 58,
+                                      height: 58,
+                                      borderRadius: 29,
+                                      backgroundColor: burstCapturing ? '#94a3b8' : '#ffffff',
+                                    }}
+                                  />
+                                </TouchableOpacity>
+
+                                <TouchableOpacity
+                                  onPress={() => setIsPureBurstCameraVisible(false)}
+                                  style={{
+                                    minWidth: 84,
+                                    height: 44,
+                                    paddingHorizontal: 14,
+                                    borderRadius: 12,
+                                    backgroundColor: '#059669',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  }}
+                                >
+                                  <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '900' }}>
+                                    Xong ({pureProofPhotoUris.length})
+                                  </Text>
+                                </TouchableOpacity>
+                              </View>
+                            </View>
+                          </View>
+                        </Modal>
 
                         {boxes.length > 0 && (
                           <TouchableOpacity

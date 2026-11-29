@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity,
   Alert, ActivityIndicator, Modal, ScrollView, TextInput,
-  KeyboardAvoidingView, Platform, RefreshControl, Image
+  KeyboardAvoidingView, Platform, RefreshControl, Image, Dimensions
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
@@ -199,14 +199,34 @@ export default function PalletListScreen({
   const [selectedBoxes, setSelectedBoxes] = useState<BoxLabel[]>([]);
   const [isLoadingBoxes, setIsLoadingBoxes] = useState(false);
 
-  // Modal xem ảnh phóng to full-screen
+  // Modal xem ảnh phóng to full-screen (hỗ trợ vuốt qua lại + nút Tiến/Lùi)
   const [previewModalImageUri, setPreviewModalImageUri] = useState<string | null>(null);
+  const [previewModalImages, setPreviewModalImages] = useState<string[]>([]);
+  const [previewModalIndex, setPreviewModalIndex] = useState<number>(0);
   const [previewModalTitle, setPreviewModalTitle] = useState<string>('');
+  const previewPagerRef = useRef<any>(null);
+  const screenWidth = Dimensions.get('window').width;
 
-  const openPreviewImage = (uri?: string | null, title?: string) => {
-    if (!uri) return;
+  const goToPreviewIndex = (idx: number) => {
+    if (previewModalImages.length === 0) return;
+    const clamped = Math.max(0, Math.min(previewModalImages.length - 1, idx));
+    setPreviewModalIndex(clamped);
+    setPreviewModalImageUri(previewModalImages[clamped]);
+    previewPagerRef.current?.scrollTo({ x: clamped * screenWidth, animated: true });
+  };
+
+  const openPreviewImage = (uri?: string | null, title?: string, allImages?: string[]) => {
+    const list = Array.isArray(allImages) && allImages.length > 0
+      ? Array.from(new Set(allImages.filter(Boolean)))
+      : (uri ? [uri] : []);
+    if (list.length === 0) return;
     setPreviewModalTitle(title || 'Ảnh con dấu');
-    setPreviewModalImageUri(uri);
+    setPreviewModalImages(list);
+    setPreviewModalIndex(0);
+    setPreviewModalImageUri(list[0]);
+    setTimeout(() => {
+      previewPagerRef.current?.scrollTo({ x: 0, animated: false });
+    }, 30);
   };
 
   const palletsLengthRef = useRef(0);
@@ -1604,6 +1624,26 @@ export default function PalletListScreen({
                        item.drive_file_id || queueMatch?.drive_file_id
                      ) || imgSrc;
 
+                const proofImgList: string[] = [];
+                if ((item as any).raw_text && String((item as any).raw_text).startsWith('{')) {
+                  try {
+                    const parsedRaw = JSON.parse(String((item as any).raw_text));
+                    if (Array.isArray(parsedRaw?.proof_images)) {
+                      parsedRaw.proof_images.forEach((u: any) => {
+                        if (typeof u === 'string' && u.trim()) {
+                          const resolved = u.startsWith('file://')
+                            ? u
+                            : (getFullStampImage(u, null, null) || u);
+                          if (resolved && !proofImgList.includes(resolved)) proofImgList.push(resolved);
+                        }
+                      });
+                    }
+                  } catch {}
+                }
+                if (proofImgList.length === 0 && (fullImgSrc || imgSrc)) {
+                  proofImgList.push(fullImgSrc || imgSrc!);
+                }
+
                 const line1 = item.stamp_line1 || queueMatch?.stamp_line1;
                 const line2 = item.stamp_line2 || queueMatch?.stamp_line2;
                 const prodTitle = item.product_name || queueMatch?.decoded_json?.productTitle || queueMatch?.decoded_json?.special12Name || (line1 ? 'Sản phẩm con dấu' : 'Pallet thùng');
@@ -1644,12 +1684,12 @@ export default function PalletListScreen({
 
                     <View style={styles.palletCardBody}>
                       <View style={{ flexDirection: 'row', gap: 10, marginBottom: 8 }}>
-                        {imgSrc ? (
+                        {imgSrc || proofImgList.length > 0 ? (
                           <TouchableOpacity
                             activeOpacity={0.8}
                             onPress={(e) => {
                               e.stopPropagation?.();
-                              openPreviewImage(fullImgSrc || imgSrc, `STT: ${item.code}`);
+                              openPreviewImage(fullImgSrc || imgSrc || proofImgList[0], `STT: ${item.code}`, proofImgList);
                             }}
                             style={{
                               width: 68,
@@ -1658,14 +1698,34 @@ export default function PalletListScreen({
                               overflow: 'hidden',
                               backgroundColor: '#1e293b',
                               borderWidth: 1,
-                              borderColor: '#475569'
+                              borderColor: proofImgList.length > 1 ? '#10b981' : '#475569',
+                              position: 'relative',
                             }}
                           >
                             <Image
-                              source={{ uri: imgSrc }}
+                              source={{ uri: imgSrc || proofImgList[0] }}
                               style={{ width: '100%', height: '100%' }}
                               resizeMode="cover"
                             />
+                            {proofImgList.length > 1 && (
+                              <View
+                                style={{
+                                  position: 'absolute',
+                                  bottom: 3,
+                                  right: 3,
+                                  paddingHorizontal: 5,
+                                  paddingVertical: 1,
+                                  borderRadius: 6,
+                                  backgroundColor: 'rgba(15, 23, 42, 0.85)',
+                                  borderWidth: 1,
+                                  borderColor: '#10b981',
+                                }}
+                              >
+                                <Text style={{ color: '#34d399', fontSize: 9.5, fontWeight: '900' }}>
+                                  {proofImgList.length} ảnh
+                                </Text>
+                              </View>
+                            )}
                           </TouchableOpacity>
                         ) : null}
                         <View style={{ flex: 1, justifyContent: 'center' }}>
@@ -3628,22 +3688,19 @@ export default function PalletListScreen({
         </View>
       </Modal>
 
-      {/* ── MODAL XEM ẢNH CON DẤU PHÓNG TO TOÀN MÀN HÌNH ───────────────── */}
+      {/* ── MODAL XEM ẢNH CON DẤU PHÓNG TO TOÀN MÀN HÌNH (VUỐT QUA LẠI + TIẾN/LÙI) ── */}
       <Modal
         visible={Boolean(previewModalImageUri)}
         transparent
         animationType="fade"
         onRequestClose={() => setPreviewModalImageUri(null)}
       >
-        <TouchableOpacity
-          activeOpacity={1}
-          onPress={() => setPreviewModalImageUri(null)}
+        <View
           style={{
             flex: 1,
-            backgroundColor: 'rgba(0,0,0,0.95)',
+            backgroundColor: 'rgba(0,0,0,0.96)',
             justifyContent: 'center',
             alignItems: 'center',
-            padding: 16,
           }}
         >
           <View style={{
@@ -3654,10 +3711,11 @@ export default function PalletListScreen({
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'space-between',
-            zIndex: 10
+            zIndex: 20
           }}>
             <Text style={{ color: '#fff', fontSize: 16, fontWeight: 'bold' }}>
               🔍 {previewModalTitle || 'Ảnh con dấu'}
+              {previewModalImages.length > 1 ? ` (${previewModalIndex + 1}/${previewModalImages.length})` : ''}
             </Text>
             <TouchableOpacity
               onPress={() => setPreviewModalImageUri(null)}
@@ -3671,18 +3729,119 @@ export default function PalletListScreen({
             </TouchableOpacity>
           </View>
 
-          {previewModalImageUri ? (
-            <Image
-              source={{ uri: previewModalImageUri }}
-              style={{ width: '100%', height: '78%', borderRadius: 12 }}
-              resizeMode="contain"
-            />
-          ) : null}
+          <View style={{ width: screenWidth, height: previewModalImages.length > 1 ? '66%' : '76%', justifyContent: 'center' }}>
+            <ScrollView
+              ref={previewPagerRef}
+              horizontal
+              pagingEnabled
+              showsHorizontalScrollIndicator={false}
+              onMomentumScrollEnd={(ev) => {
+                const offsetX = ev.nativeEvent.contentOffset.x;
+                const nextIdx = Math.round(offsetX / screenWidth);
+                if (nextIdx >= 0 && nextIdx < previewModalImages.length) {
+                  setPreviewModalIndex(nextIdx);
+                  setPreviewModalImageUri(previewModalImages[nextIdx]);
+                }
+              }}
+              style={{ width: screenWidth, height: '100%' }}
+            >
+              {(previewModalImages.length > 0 ? previewModalImages : (previewModalImageUri ? [previewModalImageUri] : [])).map((u, idx) => (
+                <View
+                  key={`${u}-${idx}`}
+                  style={{ width: screenWidth, height: '100%', justifyContent: 'center', alignItems: 'center', paddingHorizontal: 14 }}
+                >
+                  <Image
+                    source={{ uri: u }}
+                    style={{ width: '100%', height: '100%', borderRadius: 12 }}
+                    resizeMode="contain"
+                  />
+                </View>
+              ))}
+            </ScrollView>
 
-          <Text style={{ color: '#94a3b8', fontSize: 13, marginTop: 16, fontWeight: '600' }}>
-            Chạm vào bất kỳ đâu để đóng
-          </Text>
-        </TouchableOpacity>
+            {previewModalImages.length > 1 && previewModalIndex > 0 && (
+              <TouchableOpacity
+                onPress={() => goToPreviewIndex(previewModalIndex - 1)}
+                activeOpacity={0.8}
+                style={{
+                  position: 'absolute',
+                  left: 10,
+                  top: '50%',
+                  marginTop: -22,
+                  width: 44,
+                  height: 44,
+                  borderRadius: 22,
+                  backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                  borderWidth: 1,
+                  borderColor: 'rgba(255,255,255,0.35)',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  zIndex: 15,
+                }}
+              >
+                <Ionicons name="chevron-back" size={26} color="#ffffff" />
+              </TouchableOpacity>
+            )}
+
+            {previewModalImages.length > 1 && previewModalIndex < previewModalImages.length - 1 && (
+              <TouchableOpacity
+                onPress={() => goToPreviewIndex(previewModalIndex + 1)}
+                activeOpacity={0.8}
+                style={{
+                  position: 'absolute',
+                  right: 10,
+                  top: '50%',
+                  marginTop: -22,
+                  width: 44,
+                  height: 44,
+                  borderRadius: 22,
+                  backgroundColor: 'rgba(15, 23, 42, 0.78)',
+                  borderWidth: 1,
+                  borderColor: 'rgba(255,255,255,0.35)',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  zIndex: 15,
+                }}
+              >
+                <Ionicons name="chevron-forward" size={26} color="#ffffff" />
+              </TouchableOpacity>
+            )}
+          </View>
+
+          {previewModalImages.length > 1 && (
+            <View style={{ marginTop: 14, width: '100%', alignItems: 'center' }}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ gap: 8, paddingHorizontal: 12 }}
+              >
+                {previewModalImages.map((u, idx) => (
+                  <TouchableOpacity
+                    key={`${u}-${idx}`}
+                    onPress={() => goToPreviewIndex(idx)}
+                    style={{
+                      width: 56,
+                      height: 56,
+                      borderRadius: 8,
+                      overflow: 'hidden',
+                      borderWidth: 2,
+                      borderColor: idx === previewModalIndex ? '#10b981' : '#475569',
+                      opacity: idx === previewModalIndex ? 1 : 0.65,
+                    }}
+                  >
+                    <Image source={{ uri: u }} style={{ width: '100%', height: '100%' }} resizeMode="cover" />
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            </View>
+          )}
+
+          <TouchableOpacity onPress={() => setPreviewModalImageUri(null)} style={{ marginTop: 14, paddingHorizontal: 16, paddingVertical: 6 }}>
+            <Text style={{ color: '#94a3b8', fontSize: 13, fontWeight: '600' }}>
+              {previewModalImages.length > 1 ? 'Vuốt qua lại hoặc bấm ◀ ▶ · Chạm đây để đóng' : 'Chạm đây để đóng'}
+            </Text>
+          </TouchableOpacity>
+        </View>
       </Modal>
     </View>
   );

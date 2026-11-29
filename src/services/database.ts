@@ -303,6 +303,7 @@ export async function getAllPallets(): Promise<Pallet[]> {
        b.drive_file_id,
        b.drive_view_url,
        b.stamp_image_url,
+       b.raw_text,
        b.sku,
        CASE 
          WHEN EXISTS (SELECT 1 FROM boxes bx WHERE bx.pallet_id = p.id AND bx.sync_status = 'pending') THEN 'pending'
@@ -310,7 +311,7 @@ export async function getAllPallets(): Promise<Pallet[]> {
        END as sync_status
      FROM pallets p 
      LEFT JOIN (
-       SELECT pallet_id, product_name, stamp_line1, stamp_line2, spec, packaging_date, production_date, region, weight, drive_file_id, drive_view_url, stamp_image_url, sku
+       SELECT pallet_id, product_name, stamp_line1, stamp_line2, spec, packaging_date, production_date, region, weight, drive_file_id, drive_view_url, stamp_image_url, raw_text, sku
        FROM boxes
        WHERE COALESCE(stamp_line1, '') != 'CHỜ GIẢI MÃ AI'
        GROUP BY pallet_id

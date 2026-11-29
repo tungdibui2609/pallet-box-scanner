@@ -207,44 +207,78 @@ export async function syncPalletToSupabase(pallet: Pallet, boxes: BoxLabel[]): P
       if (freshLocalBoxes && freshLocalBoxes.length === boxes.length) {
         boxes = freshLocalBoxes;
       }
-      const pendingPhotoMap = new Map<string, BoxLabel[]>();
+      // Đồng bộ bù cả ảnh đơn lẻ (stamp_image_url) lẫn mảng nhiều ảnh đối soát (raw_text.proof_images)
+      const pendingProofUriSet = new Set<string>();
       for (const b of boxes) {
-        const hasRemoteUrl =
-          (b.drive_view_url && /^https?:\/\//i.test(b.drive_view_url)) ||
-          (b.stamp_image_url && /^https?:\/\//i.test(b.stamp_image_url));
-        if (hasRemoteUrl && b.drive_file_id) continue;
-
-        let localUri: string | null = null;
         if (b.stamp_image_url && b.stamp_image_url.startsWith('file://')) {
-          localUri = b.stamp_image_url;
-        } else if (b.raw_text && b.raw_text.startsWith('{')) {
+          pendingProofUriSet.add(b.stamp_image_url);
+        }
+        if (b.raw_text && b.raw_text.startsWith('{')) {
           try {
             const parsed = JSON.parse(b.raw_text);
             if (parsed?.photo_uri && String(parsed.photo_uri).startsWith('file://')) {
-              localUri = String(parsed.photo_uri);
+              pendingProofUriSet.add(String(parsed.photo_uri));
+            }
+            if (Array.isArray(parsed?.proof_images)) {
+              parsed.proof_images.forEach((u: any) => {
+                if (typeof u === 'string' && u.startsWith('file://')) {
+                  pendingProofUriSet.add(u);
+                }
+              });
             }
           } catch {}
         }
-        if (localUri) {
-          if (!pendingPhotoMap.has(localUri)) pendingPhotoMap.set(localUri, []);
-          pendingPhotoMap.get(localUri)!.push(b);
-        }
       }
 
-      if (pendingPhotoMap.size > 0) {
+      if (pendingProofUriSet.size > 0) {
         const { uploadMobileStampImageToGoogleDrive } = await import('./stampQueueService');
         const db = await getDb();
-        for (const [localUri, groupBoxes] of pendingPhotoMap.entries()) {
-          const upRes = await uploadMobileStampImageToGoogleDrive(localUri, sttCode);
+        const uploadedMap = new Map<string, { fileId: string | null; remoteUrl: string | null }>();
+        let imgIdx = 0;
+        for (const localUri of pendingProofUriSet) {
+          imgIdx++;
+          const suffix = pendingProofUriSet.size > 1 ? `${sttCode}_${imgIdx}` : sttCode;
+          const upRes = await uploadMobileStampImageToGoogleDrive(localUri, suffix);
           const remoteUrl = upRes.viewUrl || upRes.imageUrl || null;
           if (upRes.success && (upRes.fileId || remoteUrl)) {
-            for (const gb of groupBoxes) {
-              gb.drive_file_id = upRes.fileId || undefined;
-              gb.drive_view_url = remoteUrl || undefined;
-              gb.stamp_image_url = remoteUrl || undefined;
+            uploadedMap.set(localUri, { fileId: upRes.fileId || null, remoteUrl });
+          }
+        }
+
+        if (uploadedMap.size > 0) {
+          for (const gb of boxes) {
+            let changed = false;
+            if (gb.stamp_image_url && uploadedMap.has(gb.stamp_image_url)) {
+              const info = uploadedMap.get(gb.stamp_image_url)!;
+              gb.drive_file_id = info.fileId || gb.drive_file_id;
+              gb.drive_view_url = info.remoteUrl || gb.drive_view_url;
+              gb.stamp_image_url = info.remoteUrl || gb.stamp_image_url;
+              changed = true;
+            }
+            if (gb.raw_text && gb.raw_text.startsWith('{')) {
+              try {
+                const parsed = JSON.parse(gb.raw_text);
+                if (Array.isArray(parsed?.proof_images)) {
+                  const nextProofs = parsed.proof_images.map((u: string) =>
+                    uploadedMap.has(u) ? (uploadedMap.get(u)!.remoteUrl || u) : u
+                  );
+                  parsed.proof_images = nextProofs;
+                  gb.raw_text = JSON.stringify(parsed);
+                  if (!gb.stamp_image_url || gb.stamp_image_url.startsWith('file://')) {
+                    const firstRemote = nextProofs.find((u: string) => typeof u === 'string' && /^https?:\/\//i.test(u));
+                    if (firstRemote) {
+                      gb.stamp_image_url = firstRemote;
+                      gb.drive_view_url = firstRemote;
+                    }
+                  }
+                  changed = true;
+                }
+              } catch {}
+            }
+            if (changed) {
               await db.runAsync(
-                `UPDATE boxes SET drive_file_id = ?, drive_view_url = ?, stamp_image_url = ? WHERE id = ?`,
-                [upRes.fileId || null, remoteUrl, remoteUrl, gb.id]
+                `UPDATE boxes SET drive_file_id = ?, drive_view_url = ?, stamp_image_url = ?, raw_text = ? WHERE id = ?`,
+                [gb.drive_file_id || null, gb.drive_view_url || null, gb.stamp_image_url || null, gb.raw_text || null, gb.id]
               );
             }
           }
@@ -262,6 +296,18 @@ export async function syncPalletToSupabase(pallet: Pallet, boxes: BoxLabel[]): P
           : b.drive_view_url && !b.drive_view_url.startsWith('file://')
           ? b.drive_view_url
           : null;
+      let proofImages: string[] | null = null;
+      if (b.raw_text && b.raw_text.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(b.raw_text);
+          if (Array.isArray(parsed?.proof_images)) {
+            const remoteList = parsed.proof_images.filter(
+              (u: any) => typeof u === 'string' && /^https?:\/\//i.test(u)
+            );
+            if (remoteList.length > 0) proofImages = remoteList;
+          }
+        } catch {}
+      }
       const cleanSku = (b.sku || 'SKU').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
       const cleanLot = (b.lot_code || 'LOT').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
       const idxStr = String(b.box_index || '0').padStart(3, '0');
@@ -308,10 +354,11 @@ export async function syncPalletToSupabase(pallet: Pallet, boxes: BoxLabel[]): P
           production_date: b.scan_type === 'stamp' ? null : (b.production_date || null),
           packaging_date: b.packaging_date || null,
           raw_material_date: b.scan_type === 'stamp' ? (b.raw_material_date || null) : null,
-          // Đính kèm ảnh con dấu Google Drive của đợt quét này
+          // Đính kèm ảnh con dấu Google Drive của đợt quét này (hỗ trợ cả 1 ảnh và nhiều ảnh chụp liên tiếp)
           drive_file_id: b.drive_file_id || null,
           drive_view_url: b.drive_view_url && !b.drive_view_url.startsWith('file://') ? b.drive_view_url : validStampImg,
           stamp_image_url: validStampImg,
+          ...(proofImages ? { proof_images: proofImages } : {}),
         }
       };
       if (companyId) row.company_id = companyId;
