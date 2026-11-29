@@ -493,8 +493,22 @@ export async function addStampBoxToPallet(
   const id = 'bx_st_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
   const now = new Date().toISOString();
   const localPhoto = stampData.photoUri || stampData.drive_view_url || null;
+  let singleProofImages: string[] | undefined;
+  if (stampData.raw_text && stampData.raw_text.startsWith('{')) {
+    try {
+      const p = JSON.parse(stampData.raw_text);
+      if (Array.isArray(p?.proof_images) && p.proof_images.length > 0) {
+        singleProofImages = p.proof_images;
+      }
+    } catch {}
+  }
   const rawTextWithPhoto = stampData.photoUri
-    ? JSON.stringify({ text: stampData.raw_text, photo_uri: stampData.photoUri, crop_uri: (stampData as any).cropPhotoUri || stampData.photoUri })
+    ? JSON.stringify({
+        text: stampData.raw_text,
+        photo_uri: stampData.photoUri,
+        crop_uri: (stampData as any).cropPhotoUri || stampData.photoUri,
+        ...(singleProofImages ? { proof_images: singleProofImages } : {}),
+      })
     : stampData.raw_text;
 
   await db.runAsync(
@@ -718,8 +732,22 @@ export async function addStampBoxesBulkToPallet(
   const now = new Date().toISOString();
   const createdBoxes: BoxLabel[] = [];
   const localBulkPhoto = stampData.photoUri || stampData.drive_view_url || null;
+  let bulkProofImages: string[] | undefined;
+  if (stampData.raw_text && stampData.raw_text.startsWith('{')) {
+    try {
+      const p = JSON.parse(stampData.raw_text);
+      if (Array.isArray(p?.proof_images) && p.proof_images.length > 0) {
+        bulkProofImages = p.proof_images;
+      }
+    } catch {}
+  }
   const rawTextWithPhoto = stampData.photoUri
-    ? JSON.stringify({ text: stampData.raw_text, photo_uri: stampData.photoUri, crop_uri: (stampData as any).cropPhotoUri || stampData.photoUri })
+    ? JSON.stringify({
+        text: stampData.raw_text,
+        photo_uri: stampData.photoUri,
+        crop_uri: (stampData as any).cropPhotoUri || stampData.photoUri,
+        ...(bulkProofImages ? { proof_images: bulkProofImages } : {}),
+      })
     : stampData.raw_text;
 
   for (let i = 0; i < newIndexes.length; i++) {

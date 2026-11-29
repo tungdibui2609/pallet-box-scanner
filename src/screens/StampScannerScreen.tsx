@@ -3984,10 +3984,10 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                                 bottom: 0,
                                 left: 0,
                                 right: 0,
-                                paddingBottom: Platform.OS === 'android' ? 32 : 40,
+                                paddingBottom: Platform.OS === 'android' ? 76 : 48,
                                 paddingTop: 12,
                                 paddingHorizontal: 16,
-                                backgroundColor: 'rgba(2,6,23,0.72)',
+                                backgroundColor: 'rgba(2,6,23,0.78)',
                                 gap: 12,
                               }}
                             >
