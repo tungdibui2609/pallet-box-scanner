@@ -1,6 +1,9 @@
 name: Build Android APK
 
 on:
+  push:
+    tags:
+      - 'apk-*'
   workflow_dispatch:
     inputs:
       note:
