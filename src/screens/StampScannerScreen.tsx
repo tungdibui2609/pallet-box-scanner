@@ -12,6 +12,7 @@ import TextRecognition from '@react-native-ml-kit/text-recognition';
 import * as Haptics from 'expo-haptics';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../contexts/ThemeContext';
+import { CalendarPickerModal } from '../components/operations/CalendarPickerModal';
 
 import { Pallet, BoxLabel, ParsedStampData, StampFormat } from '../types';
 import {
@@ -857,10 +858,13 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
   const [sendBoxWeight, setSendBoxWeight] = useState('20');
   const [isSendingToWeb, setIsSendingToWeb] = useState(false);
 
-  // Lịch sử các Pallet đã tạo / gửi lên Server (có lọc thời gian & nhân viên)
+  // Lịch sử các Pallet đã tạo / gửi lên Server (có lọc thời gian, chọn ngày & nhân viên)
   const [isQueueHistoryModal, setIsQueueHistoryModal] = useState(false);
   const [palletHistory, setPalletHistory] = useState<PalletScanHistoryItem[]>([]);
   const [historyDaysFilter, setHistoryDaysFilter] = useState<1 | 3 | 7 | 0>(1);
+  const [historySelectedDates, setHistorySelectedDates] = useState<string[]>([]);
+  const [isHistoryCalendarOpen, setIsHistoryCalendarOpen] = useState(false);
+  const [historyAvailableDateKeys, setHistoryAvailableDateKeys] = useState<string[]>([]);
   const [historyCreatorFilter, setHistoryCreatorFilter] = useState<string>('ALL');
   const [showHistoryStats, setShowHistoryStats] = useState(false);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
@@ -1942,6 +1946,21 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     }
   }
 
+  function toLocalDateKey(isoStr: string): string {
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function formatShortHistoryDateLabel(dates: string[]): string {
+    if (dates.length === 0) return 'Chọn ngày';
+    if (dates.length === 1) {
+      const parts = dates[0].split('-');
+      return parts.length === 3 ? `${parts[2]}/${parts[1]}` : dates[0];
+    }
+    return `${dates.length} ngày`;
+  }
+
   async function loadPalletHistory(days: 1 | 3 | 7 | 0 = historyDaysFilter) {
     setIsLoadingQueueHistory(true);
     try {
@@ -1957,8 +1976,15 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
         } catch {}
       }
       const systemCode = storedSys || 'KHO_DONG_LANH';
-      const list = await fetchPalletScanHistory(systemCode, days, 150);
+      const limit = days === 0 ? 500 : 150;
+      const list = await fetchPalletScanHistory(systemCode, days, limit);
       setPalletHistory(list);
+      const dateSet = new Set<string>(historyAvailableDateKeys);
+      list.forEach((it) => {
+        const dk = toLocalDateKey(it.created_at);
+        if (dk) dateSet.add(dk);
+      });
+      setHistoryAvailableDateKeys(Array.from(dateSet));
     } catch (err: any) {
       Alert.alert('Lỗi', 'Không thể tải lịch sử Pallet: ' + (err?.message || 'Lỗi mạng'));
     } finally {
@@ -1966,32 +1992,56 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     }
   }
 
+  async function handleOpenHistoryCalendar() {
+    setIsHistoryCalendarOpen(true);
+    // Tải ngầm danh sách ngày có dữ liệu để đánh dấu chấm xanh trên lịch
+    try {
+      const storedSys = await AsyncStorage.getItem('config_system_code');
+      const systemCode = storedSys || 'KHO_DONG_LANH';
+      const allList = await fetchPalletScanHistory(systemCode, 0, 500);
+      const dateSet = new Set<string>();
+      allList.forEach((it) => {
+        const dk = toLocalDateKey(it.created_at);
+        if (dk) dateSet.add(dk);
+      });
+      setHistoryAvailableDateKeys(Array.from(dateSet));
+    } catch {
+      // ignore
+    }
+  }
+
   async function handleOpenQueueHistory() {
     setIsQueueHistoryModal(true);
-    await loadPalletHistory(historyDaysFilter);
+    await loadPalletHistory(historySelectedDates.length > 0 ? 0 : historyDaysFilter);
   }
+
+  const dateFilteredPalletHistory = useMemo(() => {
+    if (historySelectedDates.length === 0) return palletHistory;
+    const allowed = new Set(historySelectedDates);
+    return palletHistory.filter((it) => allowed.has(toLocalDateKey(it.created_at)));
+  }, [palletHistory, historySelectedDates]);
 
   const historyCreatorOptions = useMemo(() => {
     const names = new Set<string>();
-    palletHistory.forEach((item) => {
+    dateFilteredPalletHistory.forEach((item) => {
       if (item.created_by_name && item.created_by_name !== 'Không rõ') {
         names.add(item.created_by_name);
       }
     });
     return Array.from(names);
-  }, [palletHistory]);
+  }, [dateFilteredPalletHistory]);
 
   const filteredPalletHistory = useMemo(() => {
-    if (historyCreatorFilter === 'ALL') return palletHistory;
+    if (historyCreatorFilter === 'ALL') return dateFilteredPalletHistory;
     if (historyCreatorFilter === 'ME') {
-      return palletHistory.filter(
+      return dateFilteredPalletHistory.filter(
         (it) =>
           (currentUserId && it.created_by === currentUserId) ||
           (currentUserName && it.created_by_name === currentUserName)
       );
     }
-    return palletHistory.filter((it) => it.created_by_name === historyCreatorFilter);
-  }, [palletHistory, historyCreatorFilter, currentUserId, currentUserName]);
+    return dateFilteredPalletHistory.filter((it) => it.created_by_name === historyCreatorFilter);
+  }, [dateFilteredPalletHistory, historyCreatorFilter, currentUserId, currentUserName]);
 
   const palletHistoryStats = useMemo(() => {
     const totalPallets = filteredPalletHistory.length;
@@ -6182,19 +6232,20 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
               </View>
             </View>
 
-            {/* Bộ lọc thời gian: Hôm nay / 3 ngày / 7 ngày / Tất cả */}
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+            {/* Bộ lọc thời gian: Hôm nay / 3 ngày / 7 ngày / Tất cả / Chọn ngày */}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 8 }}>
               {([
                 { label: 'Hôm nay', days: 1 as const },
                 { label: '3 ngày', days: 3 as const },
                 { label: '7 ngày', days: 7 as const },
                 { label: 'Tất cả', days: 0 as const },
               ]).map((opt) => {
-                const active = historyDaysFilter === opt.days;
+                const active = historySelectedDates.length === 0 && historyDaysFilter === opt.days;
                 return (
                   <TouchableOpacity
                     key={opt.days}
                     onPress={() => {
+                      setHistorySelectedDates([]);
                       setHistoryDaysFilter(opt.days);
                       loadPalletHistory(opt.days);
                     }}
@@ -6221,6 +6272,37 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                   </TouchableOpacity>
                 );
               })}
+              <TouchableOpacity
+                onPress={handleOpenHistoryCalendar}
+                disabled={isLoadingQueueHistory}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 4,
+                  paddingHorizontal: 8,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  backgroundColor: historySelectedDates.length > 0 ? '#0284c7' : '#1e293b',
+                  borderWidth: 1,
+                  borderColor: historySelectedDates.length > 0 ? '#38bdf8' : '#334155',
+                }}
+              >
+                <Ionicons
+                  name="calendar-outline"
+                  size={13}
+                  color={historySelectedDates.length > 0 ? '#ffffff' : '#38bdf8'}
+                />
+                <Text
+                  style={{
+                    color: historySelectedDates.length > 0 ? '#ffffff' : '#38bdf8',
+                    fontSize: 11,
+                    fontWeight: '700',
+                  }}
+                >
+                  {formatShortHistoryDateLabel(historySelectedDates)}
+                </Text>
+              </TouchableOpacity>
             </View>
 
             {/* Bộ lọc người tạo (nhân viên) */}
@@ -6242,7 +6324,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                 }}
               >
                 <Text style={{ color: historyCreatorFilter === 'ALL' ? '#e0e7ff' : '#94a3b8', fontSize: 11, fontWeight: '700' }}>
-                  Tất cả NV ({palletHistory.length})
+                  Tất cả NV ({dateFilteredPalletHistory.length})
                 </Text>
               </TouchableOpacity>
 
@@ -6294,7 +6376,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
                 <Text style={{ color: '#34d399', fontWeight: '700' }}>{palletHistoryStats.totalWeight.toLocaleString('vi-VN')} Kg</Text>
               </Text>
               <TouchableOpacity
-                onPress={() => loadPalletHistory(historyDaysFilter)}
+                onPress={() => loadPalletHistory(historySelectedDates.length > 0 ? 0 : historyDaysFilter)}
                 disabled={isLoadingQueueHistory}
                 style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 4, backgroundColor: '#1e293b', borderRadius: 6 }}
               >
@@ -6312,9 +6394,11 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
               <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 }}>
                 <Ionicons name="file-tray-outline" size={38} color="#64748b" />
                 <Text style={{ color: '#94a3b8', fontSize: 13, marginTop: 8, textAlign: 'center' }}>
-                  {historyDaysFilter === 1
-                    ? 'Hôm nay chưa có Pallet nào được gửi lên.'
-                    : 'Không tìm thấy Pallet nào phù hợp bộ lọc.'}
+                  {historySelectedDates.length > 0
+                    ? 'Không có Pallet nào trong ngày đã chọn.'
+                    : historyDaysFilter === 1
+                      ? 'Hôm nay chưa có Pallet nào được gửi lên.'
+                      : 'Không tìm thấy Pallet nào phù hợp bộ lọc.'}
                 </Text>
               </View>
             ) : showHistoryStats ? (
@@ -6584,6 +6668,25 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
           </View>
         </View>
       </Modal>
+
+      <CalendarPickerModal
+        visible={isHistoryCalendarOpen}
+        onClose={() => setIsHistoryCalendarOpen(false)}
+        selectedDates={historySelectedDates}
+        availableDateKeys={historyAvailableDateKeys}
+        title="Chọn ngày xem Lịch Sử Tạo Pallet"
+        isMultiSelect={true}
+        onConfirm={(dates) => {
+          setIsHistoryCalendarOpen(false);
+          setHistorySelectedDates(dates);
+          if (dates.length > 0) {
+            setHistoryDaysFilter(0);
+            loadPalletHistory(0);
+          } else {
+            loadPalletHistory(historyDaysFilter);
+          }
+        }}
+      />
     </View>
   );
 }
