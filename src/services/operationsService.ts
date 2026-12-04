@@ -85,7 +85,9 @@ export interface DeliveryShift {
   closed_at?: string | null;
   notes?: string | null;
   simple_plan_id?: string | null;
+  simple_plan_code?: string | null;
   simple_plan_name?: string | null;
+  simple_plan_lot_code?: string | null;
   summary_data?: {
     job_name?: string;
     job_notes?: string | null;
@@ -381,17 +383,28 @@ async function attachSimplePlanNames(supabase: any, shifts: DeliveryShift[]): Pr
   if (planIds.length === 0) return shifts;
   try {
     const { data, error } = await withNetworkTimeout(
-      supabase.from('simple_production_plans').select('id, name').in('id', planIds),
+      supabase.from('simple_production_plans').select('id, code, name, production_lot_code').in('id', planIds),
       1500
     ) as any;
     if (error || !Array.isArray(data)) return shifts;
-    const map: Record<string, string> = {};
+    const map: Record<string, { code?: string | null; name?: string | null; lotCode?: string | null }> = {};
     for (const p of data) {
-      if (p?.id && p?.name) map[p.id] = p.name;
+      if (p?.id && (p?.code || p?.name || p?.production_lot_code)) {
+        map[p.id] = {
+          code: p.code || null,
+          name: p.name || null,
+          lotCode: p.production_lot_code || null,
+        };
+      }
     }
     return shifts.map(s =>
       s.simple_plan_id && map[s.simple_plan_id]
-        ? { ...s, simple_plan_name: map[s.simple_plan_id] }
+        ? {
+            ...s,
+            simple_plan_code: map[s.simple_plan_id].code || null,
+            simple_plan_name: map[s.simple_plan_id].name || null,
+            simple_plan_lot_code: map[s.simple_plan_id].lotCode || null,
+          }
         : s
     );
   } catch {
@@ -730,6 +743,39 @@ export async function getShiftJournals(shiftId: string): Promise<JournalRecord[]
 }
 
 // 6. Ghi nhận 1 lượt Nhập / Xuất (Offline-First: Phản hồi 0ms, không sợ rớt mạng)
+export function extractLotCodeFromNotes(notes?: string | null): string {
+  if (!notes) return '';
+  const m = notes.match(/\[LOT:\s*([^\]]+)\]/i);
+  return m ? m[1].trim() : '';
+}
+
+export async function checkMobileSystemHasUtilityModule(moduleId: string): Promise<boolean> {
+  const baseSys = await getCurrentSystemCode();
+  const cacheKey = `@mobile_sys_mod_${baseSys}_${moduleId}`;
+  try {
+    const supabase = await getSupabaseClient();
+    const { data, error } = await withNetworkTimeout(
+      supabase.from('systems').select('modules').eq('code', baseSys).maybeSingle(),
+      1500
+    ) as any;
+    if (!error && data) {
+      const mods = data.modules || {};
+      const arr: string[] = Array.isArray(mods.utility_modules) ? mods.utility_modules : [];
+      const enabled = arr.includes(moduleId);
+      await AsyncStorage.setItem(cacheKey, enabled ? '1' : '0').catch(() => {});
+      return enabled;
+    }
+  } catch {
+    // fallback cache
+  }
+  try {
+    const cached = await AsyncStorage.getItem(cacheKey);
+    return cached === '1';
+  } catch {
+    return false;
+  }
+}
+
 export async function submitJournalEntry(params: {
   shift: DeliveryShift;
   product: ShiftProductItem;
@@ -738,15 +784,18 @@ export async function submitJournalEntry(params: {
   type: 'in' | 'out';
   user: any;
   userNote?: string;
+  lotCode?: string;
+  sentAt?: string;
 }): Promise<string> {
   const baseSys = await getCurrentSystemCode();
   const shiftSys = getShiftSystemCode(baseSys);
   const isImport = params.type === 'in';
-  const nowIso = new Date().toISOString();
+  const nowIso = params.sentAt || new Date().toISOString();
   const jobName = params.shift.summary_data?.job_name || params.shift.notes || 'Công việc';
   const clientJournalId = generateUuidV4();
+  const cleanLot = params.lotCode?.trim() || '';
 
-  const notesTag = `[CV_ID: ${params.shift.id}] [PID: ${params.product.id}] [SKU: ${params.product.sku || ''}] [CV: ${jobName}] ${isImport ? 'Nhập kho' : 'Xuất kho'}${params.userNote ? ` - ${params.userNote.trim()}` : ''}`;
+  const notesTag = `[CV_ID: ${params.shift.id}] [PID: ${params.product.id}] [SKU: ${params.product.sku || ''}]${cleanLot ? ` [LOT: ${cleanLot}]` : ''} [CV: ${jobName}] ${isImport ? 'Nhập kho' : 'Xuất kho'}${params.userNote ? ` - ${params.userNote.trim()}` : ''}`;
   const companyId = params.user?.company_id || params.shift.company_id || null;
 
   const payload = {
@@ -842,18 +891,47 @@ export async function submitJournalEntry(params: {
 // 6.1 Cập nhật một dòng nhật ký (Sửa lượt bấm - Offline-First)
 export async function updateJournalEntry(params: {
   id: string;
+  itemName?: string;
+  productId?: string;
+  productSku?: string;
+  lotCode?: string;
+  sentAt?: string;
   quantity: number;
   unit: string;
   type: 'in' | 'out';
   notes?: string;
+  existingNotes?: string | null;
   shiftId: string;
-}): Promise<boolean> {
+}): Promise<{ bypassed: boolean }> {
   const isImport = params.type === 'in';
-  const existingNotes = params.notes || '';
-  const cvTag = `[CV_ID: ${params.shiftId}]`;
-  const cleanNotes = existingNotes.includes(cvTag) ? existingNotes : `${cvTag} ${existingNotes}`.trim();
+  const rawExisting = params.existingNotes || '';
+  const cvIdMatch = rawExisting.match(/\[CV_ID:[^\]]+\]/i);
+  const cvMatch = rawExisting.match(/\[CV:[^\]]+\]/i);
+  const oldPidMatch = rawExisting.match(/\[PID:[^\]]+\]/i);
+  const oldSkuMatch = rawExisting.match(/\[SKU:[^\]]*\]/i);
+  const oldLotMatch = rawExisting.match(/\[LOT:[^\]]*\]/i);
 
-  const payload = {
+  const tags: string[] = [];
+  if (cvIdMatch) tags.push(cvIdMatch[0]);
+  else tags.push(`[CV_ID: ${params.shiftId}]`);
+  if (params.productId) tags.push(`[PID: ${params.productId}]`);
+  else if (oldPidMatch) tags.push(oldPidMatch[0]);
+  if (params.productSku !== undefined) {
+    if (params.productSku) tags.push(`[SKU: ${params.productSku}]`);
+  } else if (oldSkuMatch) {
+    tags.push(oldSkuMatch[0]);
+  }
+  if (params.lotCode !== undefined) {
+    if (params.lotCode.trim()) tags.push(`[LOT: ${params.lotCode.trim()}]`);
+  } else if (oldLotMatch) {
+    tags.push(oldLotMatch[0]);
+  }
+  if (cvMatch) tags.push(cvMatch[0]);
+
+  const userNotePart = params.notes?.trim() ? ` - ${params.notes.trim()}` : '';
+  const cleanNotes = `${tags.join(' ')} ${isImport ? 'Nhập kho' : 'Xuất kho'}${userNotePart}`.trim();
+
+  const payload: Record<string, any> = {
     quantity_sent: params.quantity,
     unit: params.unit,
     result_quantity: params.quantity,
@@ -863,6 +941,15 @@ export async function updateJournalEntry(params: {
     status: isImport ? 'received_by_warehouse' : 'received_by_production',
     notes: cleanNotes,
   };
+  if (params.itemName && params.itemName.trim()) {
+    payload.item_name = params.itemName.trim();
+    payload.result_item_name = params.itemName.trim();
+  }
+  if (params.sentAt) {
+    payload.sent_at = params.sentAt;
+    payload.received_by_warehouse_at = isImport ? params.sentAt : null;
+    payload.received_by_production_at = !isImport ? params.sentAt : null;
+  }
 
   // Cập nhật cache local
   const currentJournals = await getCachedJournals(params.shiftId);
@@ -870,12 +957,14 @@ export async function updateJournalEntry(params: {
     if (j.id === params.id) {
       return {
         ...j,
+        item_name: payload.item_name || j.item_name,
         quantity_sent: params.quantity,
         unit: params.unit,
         from_department: payload.from_department,
         to_department: payload.to_department,
         status: payload.status,
         notes: cleanNotes,
+        sent_at: payload.sent_at || j.sent_at,
       };
     }
     return j;
@@ -887,14 +976,13 @@ export async function updateJournalEntry(params: {
     const queue = await getOfflineOperationsQueue();
     const qItem = queue.find(q => q.type === 'SUBMIT_JOURNAL' && q.payload?.offlineRecord?.id === params.id);
     if (qItem) {
-      qItem.payload.payload.quantity_sent = params.quantity;
-      qItem.payload.payload.unit = params.unit;
-      qItem.payload.payload.result_quantity = params.quantity;
-      qItem.payload.payload.result_unit = params.unit;
+      Object.assign(qItem.payload.payload, payload);
       qItem.payload.offlineRecord.quantity_sent = params.quantity;
       qItem.payload.offlineRecord.unit = params.unit;
+      if (payload.item_name) qItem.payload.offlineRecord.item_name = payload.item_name;
+      if (payload.sent_at) qItem.payload.offlineRecord.sent_at = payload.sent_at;
       await saveOfflineOperationsQueue(queue);
-      return true;
+      return { bypassed: true };
     }
   }
 
@@ -916,7 +1004,7 @@ export async function updateJournalEntry(params: {
       .update(payload)
       .eq('id', params.id);
     if (error) throw error;
-    return true;
+    return { bypassed: true };
   }
 
   await submitMobileApprovalRequest({
@@ -926,12 +1014,180 @@ export async function updateJournalEntry(params: {
     targetTable: 'delivery_journal',
     targetId: params.id,
     shiftId: params.shiftId,
-    targetLabel: beforeRow?.item_name || 'Dòng số liệu',
+    targetLabel: payload.item_name || beforeRow?.item_name || 'Dòng số liệu',
     beforeData: beforeRow || null,
     afterData: payload,
   });
 
-  return true;
+  return { bypassed: false };
+}
+
+/** Đồng bộ lại summary_data cho các lần chốt tạm trên App Android. */
+export async function syncMobileSubShiftsSummaries(params: {
+  subShifts: SubShift[];
+  journals: JournalRecord[];
+  jobName?: string;
+}): Promise<void> {
+  const { subShifts, journals, jobName } = params;
+  if (!subShifts || subShifts.length === 0) return;
+  const supabase = await getSupabaseClient();
+  const baseSys = await getCurrentSystemCode();
+  const shiftSys = getShiftSystemCode(baseSys);
+  const sysCodes = Array.from(new Set([shiftSys, baseSys]));
+  const toMs = (s?: string | null) => {
+    if (!s) return 0;
+    const t = new Date(s).getTime();
+    return isNaN(t) ? 0 : t;
+  };
+
+  try {
+    await Promise.all(
+      subShifts.map(async (ss, idx) => {
+        const ssFrom = toMs(ss.from_time);
+        const ssTo = toMs(ss.to_time);
+        const prevTo = idx > 0 ? toMs(subShifts[idx - 1]?.to_time) : ssFrom;
+        const lines = journals.filter(j => {
+          const jTime = toMs(j.sent_at);
+          return idx === 0 ? jTime >= ssFrom && jTime <= ssTo : jTime > prevTo && jTime <= ssTo;
+        });
+        const products_summary: Record<
+          string,
+          { product_name: string; unit: string; lot_code?: string; in_qty: number; out_qty: number; in_count: number; out_count: number }
+        > = {};
+        lines.forEach(l => {
+          const pName = l.item_name || 'Hàng hóa';
+          const u = l.unit || 'Thùng';
+          const lotCode = extractLotCodeFromNotes(l.notes);
+          const key = lotCode ? `${pName}_${u}_LOT_${lotCode}` : `${pName}_${u}`;
+          if (!products_summary[key]) {
+            products_summary[key] = { product_name: pName, unit: u, lot_code: lotCode || undefined, in_qty: 0, out_qty: 0, in_count: 0, out_count: 0 };
+          }
+          const q = Number(l.quantity_sent) || 0;
+          const isIn = l.to_department === 'Kho' || (l.notes && l.notes.includes('Nhập kho'));
+          if (isIn) {
+            products_summary[key].in_qty += q;
+            products_summary[key].in_count += 1;
+          } else {
+            products_summary[key].out_qty += q;
+            products_summary[key].out_count += 1;
+          }
+        });
+        const nextSummary = {
+          ...(ss.summary_data || {}),
+          job_name: ss.summary_data?.job_name || jobName || '',
+          total_records: lines.length,
+          products_summary,
+          journal_ids: lines.map(l => l.id),
+        };
+        await supabase
+          .from('delivery_sub_shifts')
+          .update({ summary_data: nextSummary })
+          .eq('id', ss.id)
+          .in('system_code', sysCodes);
+      })
+    );
+  } catch (err) {
+    console.warn('syncMobileSubShiftsSummaries error:', err);
+  }
+}
+
+/** Chỉnh mốc ngày giờ (from_time -> to_time) của 1 lần chốt ca tạm trên App Android, tùy chọn dời ngày toàn bộ dòng bên trong. */
+export async function updateMobileSubShiftTiming(params: {
+  shiftId: string;
+  subShift: SubShift;
+  subShifts: SubShift[];
+  allJournals: JournalRecord[];
+  fromIso: string;
+  toIso: string;
+  notes: string | null;
+  shiftLinesWithSubShift: boolean;
+  jobName?: string;
+}): Promise<{ movedCount: number }> {
+  const { shiftId, subShift, subShifts, allJournals, fromIso, toIso, notes, shiftLinesWithSubShift, jobName } = params;
+  const supabase = await getSupabaseClient();
+  const baseSys = await getCurrentSystemCode();
+  const shiftSys = getShiftSystemCode(baseSys);
+  const sysCodes = Array.from(new Set([shiftSys, baseSys]));
+  const toMs = (s?: string | null) => {
+    if (!s) return 0;
+    const t = new Date(s).getTime();
+    return isNaN(t) ? 0 : t;
+  };
+
+  const subIdx = subShifts.findIndex(s => s.id === subShift.id);
+  let nextJournals = allJournals;
+  let movedCount = 0;
+
+  if (shiftLinesWithSubShift && subIdx >= 0) {
+    const oldFromMs = toMs(subShift.from_time);
+    const oldToMs = toMs(subShift.to_time);
+    const prevToMs = subIdx > 0 ? toMs(subShifts[subIdx - 1]?.to_time) : oldFromMs;
+    const currentLines = allJournals.filter(l => {
+      const jt = toMs(l.sent_at);
+      return subIdx === 0 ? jt >= oldFromMs && jt <= oldToMs : jt > prevToMs && jt <= oldToMs;
+    });
+
+    if (currentLines.length > 0) {
+      const newFromMs = toMs(fromIso);
+      const newToMs = toMs(toIso);
+      const deltaMs = newFromMs - oldFromMs;
+      const lowerBoundMs =
+        subIdx === 0
+          ? newFromMs
+          : prevToMs < newToMs
+            ? Math.max(newFromMs, prevToMs + 1000)
+            : newFromMs;
+
+      const updatedMap = new Map<string, string>();
+      await Promise.all(
+        currentLines.map(async line => {
+          let targetMs = toMs(line.sent_at) + deltaMs;
+          if (targetMs < lowerBoundMs) targetMs = lowerBoundMs;
+          if (targetMs > newToMs) targetMs = newToMs;
+          const targetIso = new Date(targetMs).toISOString();
+          const isIn = line.to_department === 'Kho' || (line.notes && line.notes.includes('Nhập kho'));
+          const { error: lineErr } = await supabase
+            .from('delivery_journal')
+            .update({
+              sent_at: targetIso,
+              received_by_warehouse_at: isIn ? targetIso : null,
+              received_by_production_at: !isIn ? targetIso : null,
+            })
+            .eq('id', line.id)
+            .in('system_code', sysCodes);
+          if (lineErr) throw lineErr;
+          updatedMap.set(line.id, targetIso);
+        })
+      );
+      movedCount = updatedMap.size;
+      nextJournals = allJournals.map(j => {
+        const ns = updatedMap.get(j.id);
+        return ns ? { ...j, sent_at: ns } : j;
+      });
+      await setCachedJournals(shiftId, nextJournals);
+    }
+  }
+
+  const { error } = await supabase
+    .from('delivery_sub_shifts')
+    .update({
+      from_time: fromIso,
+      to_time: toIso,
+      notes,
+    })
+    .eq('id', subShift.id)
+    .in('system_code', sysCodes);
+  if (error) throw error;
+
+  const updatedSubShifts = subShifts.map(ss =>
+    ss.id === subShift.id ? { ...ss, from_time: fromIso, to_time: toIso, notes } : ss
+  );
+  await syncMobileSubShiftsSummaries({
+    subShifts: updatedSubShifts,
+    journals: nextJournals,
+    jobName,
+  });
+  return { movedCount };
 }
 
 // 6.2 Xóa một dòng nhật ký (Xóa lượt bấm nhầm - Offline-First)
@@ -1071,8 +1327,9 @@ export async function closeShift(params: {
     if (isImport) unitsSummary[u].received += qty;
     else unitsSummary[u].sent += qty;
 
-    const key = `${name}_${u}`;
-    if (!productsSummary[key]) productsSummary[key] = { product_name: name, unit: u, in_qty: 0, out_qty: 0 };
+    const lotCode = extractLotCodeFromNotes(j.notes);
+    const key = lotCode ? `${name}_${u}_LOT_${lotCode}` : `${name}_${u}`;
+    if (!productsSummary[key]) (productsSummary as any)[key] = { product_name: name, unit: u, lot_code: lotCode || undefined, in_qty: 0, out_qty: 0 };
     if (isImport) productsSummary[key].in_qty += qty;
     else productsSummary[key].out_qty += qty;
   });
@@ -1884,8 +2141,9 @@ export async function createSubShift(params: {
     }
     unitMap[u].count += 1;
 
-    const key = `${name}___${u}`;
-    if (!prodMap[key]) prodMap[key] = { product_name: name, unit: u, in_qty: 0, out_qty: 0, count: 0 };
+    const lotCode = extractLotCodeFromNotes(l.notes);
+    const key = lotCode ? `${name}___${u}___LOT_${lotCode}` : `${name}___${u}`;
+    if (!prodMap[key]) prodMap[key] = { product_name: name, unit: u, lot_code: lotCode || undefined, in_qty: 0, out_qty: 0, count: 0 };
     if (isImport) prodMap[key].in_qty += qty;
     else prodMap[key].out_qty += qty;
     prodMap[key].count += 1;

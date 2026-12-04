@@ -14,6 +14,7 @@ import {
   Modal,
   AppState,
   Platform,
+  Keyboard,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -33,6 +34,10 @@ import {
   submitJournalEntry,
   updateJournalEntry,
   deleteJournalEntry,
+  syncMobileSubShiftsSummaries,
+  updateMobileSubShiftTiming,
+  extractLotCodeFromNotes,
+  checkMobileSystemHasUtilityModule,
   syncPinnedProducts,
   getWarehouseProducts,
   getSubShifts,
@@ -57,6 +62,7 @@ import CloseJobModal from '../components/operations/CloseJobModal';
 import InterimCloseModal from '../components/operations/InterimCloseModal';
 import ProductHistoryModal from '../components/operations/ProductHistoryModal';
 import EditJournalModal from '../components/operations/EditJournalModal';
+import EditSubShiftModal from '../components/operations/EditSubShiftModal';
 import PastShiftDetailModal from '../components/operations/PastShiftDetailModal';
 import AggregatedReportModal from '../components/operations/AggregatedReportModal';
 import { CalendarPickerModal } from '../components/operations/CalendarPickerModal';
@@ -147,6 +153,7 @@ function cleanUserNotes(notes?: string | null): string {
     .replace(/\[CV_ID:\s*[^\]]+\]/gi, '')
     .replace(/\[PID:\s*[^\]]+\]/gi, '')
     .replace(/\[SKU:\s*[^\]]*\]/gi, '')
+    .replace(/\[LOT:\s*[^\]]*\]/gi, '')
     .replace(/\[CV:\s*[^\]]+\]/gi, '')
     .replace(/Nhập kho|Xuất kho/gi, '')
     .replace(/^[\s-]+/, '')
@@ -311,7 +318,64 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
 
   // Chỉnh sửa dòng ghi nhận
   const [editingRecord, setEditingRecord] = useState<JournalRecord | null>(null);
+  const [editModalMode, setEditModalMode] = useState<'edit' | 'add'>('edit');
+  const [addTargetSubShiftId, setAddTargetSubShiftId] = useState<string | 'current' | null>(null);
   const [isEditModalVisible, setIsEditModalVisible] = useState(false);
+  const [editingSubShift, setEditingSubShift] = useState<SubShift | null>(null);
+  const [hasSimplePlanModule, setHasSimplePlanModule] = useState(false);
+  const [selectedLotMap, setSelectedLotMap] = useState<Record<string, string>>({});
+  const [lotModalProduct, setLotModalProduct] = useState<ShiftProductItem | null>(null);
+  const [lotModalInput, setLotModalInput] = useState('');
+  const [lotModalKeyboardHeight, setLotModalKeyboardHeight] = useState(0);
+
+  useEffect(() => {
+    const showSub = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      e => setLotModalKeyboardHeight(e.endCoordinates?.height || 0)
+    );
+    const hideSub = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => setLotModalKeyboardHeight(0)
+    );
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    checkMobileSystemHasUtilityModule('simple_production_plan').then(enabled => {
+      if (active) setHasSimplePlanModule(enabled);
+    });
+    return () => { active = false; };
+  }, [isActive]);
+
+  useEffect(() => {
+    setSelectedLotMap({});
+  }, [selectedShift?.id]);
+
+  const getEffectiveProductLot = useCallback(
+    (productId: string) => {
+      if (!hasSimplePlanModule) return '';
+      if (Object.prototype.hasOwnProperty.call(selectedLotMap, productId)) {
+        return (selectedLotMap[productId] || '').trim();
+      }
+      return (selectedShift?.simple_plan_lot_code || '').trim();
+    },
+    [hasSimplePlanModule, selectedLotMap, selectedShift?.simple_plan_lot_code]
+  );
+
+  const knownLotCodes = useMemo(() => {
+    const s = new Set<string>();
+    if (selectedShift?.simple_plan_lot_code?.trim()) s.add(selectedShift.simple_plan_lot_code.trim());
+    Object.values(selectedLotMap).forEach(v => { if (v && v.trim()) s.add(v.trim()); });
+    allJournals.forEach(j => {
+      const lc = extractLotCodeFromNotes(j.notes);
+      if (lc) s.add(lc);
+    });
+    return Array.from(s);
+  }, [selectedShift?.simple_plan_lot_code, selectedLotMap, allJournals]);
 
   // Modals
   const [padProduct, setPadProduct] = useState<ShiftProductItem | null>(null);
@@ -1399,7 +1463,7 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
         from_department: type === 'in' ? 'Sản xuất' : 'Kho',
         to_department: type === 'in' ? 'Kho' : 'Sản xuất',
         status: type === 'in' ? 'received_by_warehouse' : 'received_by_production',
-        notes: `[CV_ID: ${targetShift.id}] [PID: ${targetProduct.id}] [SKU: ${targetProduct.sku || ''}] ${type === 'in' ? 'Nhập kho' : 'Xuất kho'}${note ? ` - ${note}` : ''}`,
+        notes: `[CV_ID: ${targetShift.id}] [PID: ${targetProduct.id}] [SKU: ${targetProduct.sku || ''}]${getEffectiveProductLot(targetProduct.id) ? ` [LOT: ${getEffectiveProductLot(targetProduct.id)}]` : ''} ${type === 'in' ? 'Nhập kho' : 'Xuất kho'}${note ? ` - ${note}` : ''}`,
         sent_by_name: user?.full_name || 'Nhân viên kho',
         sent_at: new Date().toISOString(),
         system_code: targetShift.system_code,
@@ -1418,6 +1482,7 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
         type,
         user,
         userNote: note,
+        lotCode: getEffectiveProductLot(targetProduct.id) || undefined,
       });
       if (images && images.length > 0) {
         const count = images.length;
@@ -1551,23 +1616,152 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
 
   // Mở modal sửa dòng nhật ký
   const handleStartEdit = (record: JournalRecord) => {
+    setEditModalMode('edit');
     setEditingRecord(record);
+    setAddTargetSubShiftId(null);
     setIsEditModalVisible(true);
   };
 
-  // Lưu cập nhật dòng nhật ký
-  const handleUpdateJournalSubmit = async ({ id, quantity, unit, type, notes }: { id: string; quantity: number; unit: string; type: 'in' | 'out'; notes?: string }) => {
+  // Mở modal thêm sản phẩm mới vào 1 lần chốt ca tạm (hoặc đợt đang nhập)
+  const handleStartAddToSubShift = (targetId: string | 'current') => {
+    if (!selectedShift) {
+      Alert.alert('Chưa có công việc', 'Vui lòng mở hoặc chọn công việc trước khi thêm sản phẩm.');
+      return;
+    }
+    setEditModalMode('add');
+    setEditingRecord(null);
+    setAddTargetSubShiftId(targetId);
+    setIsEditModalVisible(true);
+  };
+
+  // Lưu cập nhật hoặc thêm mới dòng nhật ký
+  const handleUpdateJournalSubmit = async (params: {
+    mode: 'edit' | 'add';
+    id?: string;
+    itemName: string;
+    productId?: string;
+    productSku?: string;
+    lotCode?: string;
+    sentAt: string;
+    quantity: number;
+    unit: string;
+    type: 'in' | 'out';
+    notes?: string;
+  }) => {
     if (!selectedShift) return;
-    await updateJournalEntry({
-      id,
-      quantity,
-      unit,
-      type,
-      notes,
+    if (params.mode === 'add') {
+      const matchedProd =
+        pinnedProducts.find(p => p.name === params.itemName) ||
+        allProducts.find(p => p.name === params.itemName) || {
+          id: params.productId || `custom_${Date.now()}`,
+          name: params.itemName,
+          sku: params.productSku || 'TỰ DO',
+          unit: params.unit,
+        };
+      const newId = await submitJournalEntry({
+        shift: selectedShift,
+        product: matchedProd,
+        quantity: params.quantity,
+        unit: params.unit,
+        type: params.type,
+        user,
+        userNote: params.notes,
+        lotCode: params.lotCode || undefined,
+        sentAt: params.sentAt,
+      });
+      if (subShifts.length > 0 && !newId.startsWith('offline_jn_')) {
+        const nextJournals: JournalRecord[] = [
+          {
+            id: newId,
+            item_name: params.itemName,
+            quantity_sent: params.quantity,
+            unit: params.unit,
+            from_department: params.type === 'in' ? 'Sản xuất' : 'Kho',
+            to_department: params.type === 'in' ? 'Kho' : 'Sản xuất',
+            status: params.type === 'in' ? 'received_by_warehouse' : 'received_by_production',
+            notes: params.notes || null,
+            sent_by_name: user?.full_name || 'Nhân viên kho',
+            sent_at: params.sentAt,
+          },
+          ...allJournals.filter(j => j.id !== newId),
+        ];
+        await syncMobileSubShiftsSummaries({
+          subShifts,
+          journals: nextJournals,
+          jobName: selectedShift.summary_data?.job_name || selectedShift.notes || '',
+        });
+      }
+      await reloadShiftData(selectedShift.id);
+      refreshPendingCount();
+      return;
+    }
+
+    if (!params.id) return;
+    const beforeRec = allJournals.find(j => j.id === params.id);
+    const res = await updateJournalEntry({
+      id: params.id,
+      itemName: params.itemName,
+      productId: params.productId,
+      productSku: params.productSku,
+      lotCode: params.lotCode,
+      sentAt: params.sentAt,
+      quantity: params.quantity,
+      unit: params.unit,
+      type: params.type,
+      notes: params.notes,
+      existingNotes: beforeRec?.notes,
       shiftId: selectedShift.id,
     });
+    if (res.bypassed && subShifts.length > 0 && !params.id.startsWith('offline_jn_')) {
+      const nextJournals = allJournals.map(j =>
+        j.id === params.id
+          ? {
+              ...j,
+              item_name: params.itemName,
+              quantity_sent: params.quantity,
+              unit: params.unit,
+              from_department: params.type === 'in' ? 'Sản xuất' : 'Kho',
+              to_department: params.type === 'in' ? 'Kho' : 'Sản xuất',
+              sent_at: params.sentAt,
+            }
+          : j
+      );
+      await syncMobileSubShiftsSummaries({
+        subShifts,
+        journals: nextJournals,
+        jobName: selectedShift.summary_data?.job_name || selectedShift.notes || '',
+      });
+    }
     await reloadShiftData(selectedShift.id);
     refreshPendingCount();
+  };
+
+  // Lưu chỉnh sửa mốc ngày giờ của 1 Lần chốt ca tạm
+  const handleUpdateSubShiftSubmit = async (data: {
+    fromIso: string;
+    toIso: string;
+    notes: string | null;
+    shiftLinesWithSubShift: boolean;
+  }) => {
+    if (!editingSubShift || !selectedShift) return;
+    const { movedCount } = await updateMobileSubShiftTiming({
+      shiftId: selectedShift.id,
+      subShift: editingSubShift,
+      subShifts,
+      allJournals,
+      fromIso: data.fromIso,
+      toIso: data.toIso,
+      notes: data.notes,
+      shiftLinesWithSubShift: data.shiftLinesWithSubShift,
+      jobName: selectedShift.summary_data?.job_name || selectedShift.notes || '',
+    });
+    await reloadShiftData(selectedShift.id);
+    Alert.alert(
+      'Đã cập nhật đợt',
+      movedCount > 0
+        ? `Đã cập nhật Đợt #${editingSubShift.sub_shift_number} và dời ngày cho ${movedCount} dòng bên trong.`
+        : `Đã cập nhật thời gian Đợt #${editingSubShift.sub_shift_number}.`
+    );
   };
 
   // Xóa lượt ghi nhận
@@ -1684,7 +1878,15 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                   <View style={{ flex: 1 }}>
                     <Text style={styles.jobLabel} numberOfLines={1}>
                       Công việc {openShifts.length > 1 ? `(${openShifts.length} đang mở)` : ''}
-                      {selectedShift?.simple_plan_name ? ` • KHSX: ${selectedShift.simple_plan_name}` : ''}
+                      {(selectedShift?.simple_plan_code || selectedShift?.simple_plan_lot_code || selectedShift?.simple_plan_name)
+                        ? ` • KHSX: ${[
+                            selectedShift?.simple_plan_code,
+                            selectedShift?.simple_plan_lot_code ? `Lô: ${selectedShift.simple_plan_lot_code}` : null,
+                            selectedShift?.simple_plan_name,
+                          ]
+                            .filter(Boolean)
+                            .join(' • ')}`
+                        : ''}
                     </Text>
                     <Text style={styles.jobTitle} numberOfLines={1}>
                       {currentJobName}
@@ -1769,7 +1971,7 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                         <Text style={[styles.dropdownItemText, { flex: 0 }, isCur && { color: '#4338ca', fontWeight: '800' }]} numberOfLines={1}>
                           {name}
                         </Text>
-                        {!!s.simple_plan_name && (
+                        {!!(s.simple_plan_code || s.simple_plan_name) && (
                           <View
                             style={{
                               paddingHorizontal: 6,
@@ -1778,11 +1980,28 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                               backgroundColor: '#fff7ed',
                               borderWidth: 1,
                               borderColor: '#fed7aa',
-                              maxWidth: 140,
+                              maxWidth: 190,
                             }}
                           >
                             <Text style={{ fontSize: 10, fontWeight: '700', color: '#c2410c' }} numberOfLines={1}>
-                              {s.simple_plan_name}
+                              {[s.simple_plan_code, s.simple_plan_name].filter(Boolean).join(' • ')}
+                            </Text>
+                          </View>
+                        )}
+                        {!!s.simple_plan_lot_code && (
+                          <View
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 2,
+                              borderRadius: 6,
+                              backgroundColor: '#f5f3ff',
+                              borderWidth: 1,
+                              borderColor: '#ddd6fe',
+                              maxWidth: 140,
+                            }}
+                          >
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: '#6d28d9' }} numberOfLines={1}>
+                              Lô: {s.simple_plan_lot_code}
                             </Text>
                           </View>
                         )}
@@ -2037,6 +2256,47 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                           {item.sku ? (
                             <Text style={styles.cardProductSku}>{item.sku}</Text>
                           ) : null}
+                          {hasSimplePlanModule && (() => {
+                            const effLot = getEffectiveProductLot(item.id);
+                            return (
+                              <TouchableOpacity
+                                onPress={() => {
+                                  setLotModalProduct(item);
+                                  setLotModalInput(effLot);
+                                }}
+                                activeOpacity={0.75}
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 3,
+                                  paddingHorizontal: 6,
+                                  paddingVertical: 1.5,
+                                  borderRadius: 6,
+                                  backgroundColor: effLot
+                                    ? isDark ? 'rgba(139,92,246,0.22)' : '#f5f3ff'
+                                    : isDark ? '#1e293b' : '#f8fafc',
+                                  borderWidth: 1,
+                                  borderStyle: effLot ? 'solid' : 'dashed',
+                                  borderColor: effLot
+                                    ? isDark ? 'rgba(167,139,250,0.45)' : '#ddd6fe'
+                                    : isDark ? '#475569' : '#cbd5e1',
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: '800',
+                                    color: effLot
+                                      ? isDark ? '#c4b5fd' : '#6d28d9'
+                                      : isDark ? '#94a3b8' : '#64748b',
+                                  }}
+                                >
+                                  {effLot ? `Lô: ${effLot}` : '+ Lô'}
+                                </Text>
+                                {effLot ? <Ionicons name="pencil" size={9} color={isDark ? '#c4b5fd' : '#6d28d9'} /> : null}
+                              </TouchableOpacity>
+                            );
+                          })()}
                           {isLatest && (
                             <View
                               style={{
@@ -2393,6 +2653,22 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
 
                                   {isExpanded && (
                                     <View style={styles.subShiftDetails}>
+                                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingHorizontal: 10, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: 'rgba(245,158,11,0.18)' }}>
+                                        <TouchableOpacity
+                                          onPress={() => setEditingSubShift(ss)}
+                                          style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8, backgroundColor: 'rgba(245,158,11,0.18)', borderWidth: 1, borderColor: 'rgba(245,158,11,0.4)' }}
+                                        >
+                                          <Ionicons name="calendar-outline" size={13} color="#fcd34d" />
+                                          <Text style={{ fontSize: 11, fontWeight: '700', color: '#fcd34d' }}>Chỉnh ngày đợt</Text>
+                                        </TouchableOpacity>
+                                        <TouchableOpacity
+                                          onPress={() => handleStartAddToSubShift(ss.id)}
+                                          style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8, backgroundColor: 'rgba(16,185,129,0.18)', borderWidth: 1, borderColor: 'rgba(16,185,129,0.4)' }}
+                                        >
+                                          <Ionicons name="add" size={14} color="#6ee7b7" />
+                                          <Text style={{ fontSize: 11, fontWeight: '700', color: '#6ee7b7' }}>Thêm SP</Text>
+                                        </TouchableOpacity>
+                                      </View>
                                       {filteredSubRecords.length === 0 ? (
                                         <Text style={styles.emptySubRecordsText}>
                                           Không có lượt {journalFilter === 'in' ? 'Nhập' : 'Xuất'} nào trong đợt này.
@@ -2478,6 +2754,7 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
 
                                                 <Text style={styles.journalMetaText}>
                                                   {formatDateTime(record.sent_at)} • {record.sent_by_name || 'Nhân viên'}
+                                                  {extractLotCodeFromNotes(record.notes) ? ` • Lô: ${extractLotCodeFromNotes(record.notes)}` : ''}
                                                   {userNote ? ` • 💬 ${userNote}` : ''}
                                                 </Text>
                                               </View>
@@ -2496,6 +2773,20 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                                 </View>
                               );
                             })}
+
+                            {/* Thanh tiêu đề đợt hiện tại + nút Thêm SP */}
+                            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4, marginBottom: 6, paddingHorizontal: 2 }}>
+                              <Text style={{ fontSize: 11, fontWeight: '700', color: '#94a3b8' }}>
+                                {subShifts.length > 0 ? `Đang nhập: Đợt #${subShifts.length + 1}` : 'Danh sách lượt ghi nhận'}
+                              </Text>
+                              <TouchableOpacity
+                                onPress={() => handleStartAddToSubShift('current')}
+                                style={{ flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8, backgroundColor: 'rgba(16,185,129,0.16)', borderWidth: 1, borderColor: 'rgba(16,185,129,0.4)' }}
+                              >
+                                <Ionicons name="add" size={14} color="#6ee7b7" />
+                                <Text style={{ fontSize: 11, fontWeight: '700', color: '#6ee7b7' }}>Thêm SP</Text>
+                              </TouchableOpacity>
+                            </View>
 
                             {/* 2. Đợt hiện tại (các lượt bấm sau lần chốt tạm gần nhất, hoặc toàn bộ nếu chưa chốt tạm) */}
                             {(() => {
@@ -2605,6 +2896,7 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
 
                                       <Text style={styles.journalMetaText}>
                                         {formatDateTime(record.sent_at)} • {record.sent_by_name || 'Nhân viên'}
+                                        {extractLotCodeFromNotes(record.notes) ? ` • Lô: ${extractLotCodeFromNotes(record.notes)}` : ''}
                                         {userNote ? ` • 💬 ${userNote}` : ''}
                                       </Text>
                                     </View>
@@ -2622,14 +2914,15 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                       <View style={styles.summaryTabContainer}>
                         {/* 1. Chi tiết theo Mặt hàng */}
                         {(() => {
-                          const prodMap: Record<string, { name: string; unit: string; inQty: number; outQty: number }> = {};
+                          const prodMap: Record<string, { name: string; unit: string; lotCode: string; inQty: number; outQty: number }> = {};
                           allJournals.forEach(j => {
                             const name = (j.item_name || '').trim();
                             if (!name) return;
                             const rawUnit = (j.unit || 'Thùng (20kg)').trim();
                             const u = standardizeUnitLabel(rawUnit);
-                            const key = `${name}___${u}`;
-                            if (!prodMap[key]) prodMap[key] = { name, unit: u, inQty: 0, outQty: 0 };
+                            const lotCode = extractLotCodeFromNotes(j.notes);
+                            const key = lotCode ? `${name}___${u}___LOT_${lotCode}` : `${name}___${u}`;
+                            if (!prodMap[key]) prodMap[key] = { name, unit: u, lotCode, inQty: 0, outQty: 0 };
                             const isImport = j.to_department === 'Kho' || (j.notes && j.notes.includes('Nhập kho'));
                             const qty = Number(j.quantity_sent || (j as any).result_quantity || 0);
                             if (isImport) prodMap[key].inQty += qty;
@@ -2669,15 +2962,22 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                                         <Text style={[styles.summaryTh, { flex: 1, textAlign: 'right', color: colors.success }]}>Nhập (+)</Text>
                                         <Text style={[styles.summaryTh, { flex: 1, textAlign: 'right', color: colors.danger }]}>Xuất (-)</Text>
                                       </View>
-                                      {list.map(row => (
-                                        <View key={`${row.name}_${row.unit}`} style={styles.summaryTableRow}>
+                                      {list.map((row, rIdx) => (
+                                        <View key={`${row.name}_${row.unit}_${row.lotCode}_${rIdx}`} style={styles.summaryTableRow}>
                                           <View style={{ flex: 3 }}>
                                             <Text style={[styles.summaryTd, { fontWeight: '700', color: colors.text }]} numberOfLines={2}>
                                               {row.name}
                                             </Text>
-                                            <Text style={{ fontSize: 10, color: colors.primarySoftText, fontWeight: '800' }}>
-                                              {row.unit}
-                                            </Text>
+                                            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
+                                              <Text style={{ fontSize: 10, color: colors.primarySoftText, fontWeight: '800' }}>
+                                                {row.unit}
+                                              </Text>
+                                              {!!row.lotCode && (
+                                                <Text style={{ fontSize: 10, color: '#a78bfa', fontWeight: '800' }}>
+                                                  • Lô: {row.lotCode}
+                                                </Text>
+                                              )}
+                                            </View>
                                           </View>
                                           <Text style={[styles.summaryTd, { flex: 1, textAlign: 'right', color: colors.success, fontWeight: '800' }]}>+{row.inQty}</Text>
                                           <Text style={[styles.summaryTd, { flex: 1, textAlign: 'right', color: colors.danger, fontWeight: '800' }]}>-{row.outQty}</Text>
@@ -4219,15 +4519,145 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
         onClose={() => setIsHistoryVisible(false)}
       />
 
-      {/* 6. Modal Chỉnh sửa lượt ghi nhận */}
+      {/* 6. Modal Chỉnh sửa / Thêm mới lượt ghi nhận */}
       <EditJournalModal
         visible={isEditModalVisible}
+        mode={editModalMode}
         record={editingRecord}
+        initialSubShiftId={addTargetSubShiftId}
+        initialLotCode={hasSimplePlanModule ? (selectedShift?.simple_plan_lot_code || '') : ''}
+        enableLotTracking={hasSimplePlanModule}
+        suggestedLotCodes={knownLotCodes}
+        subShifts={subShifts}
+        pinnedProducts={pinnedProducts}
+        allProducts={allProducts}
         onClose={() => {
           setIsEditModalVisible(false);
           setEditingRecord(null);
         }}
         onSubmit={handleUpdateJournalSubmit}
+      />
+
+      {/* 6c. Modal bấm nhanh đổi / nhập số lô trên dòng sản phẩm */}
+      <Modal
+        visible={lotModalProduct !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setLotModalProduct(null)}
+      >
+        <TouchableOpacity
+          activeOpacity={1}
+          onPress={() => setLotModalProduct(null)}
+          style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end', paddingBottom: lotModalKeyboardHeight }}
+        >
+          <TouchableOpacity
+            activeOpacity={1}
+            onPress={() => {}}
+            style={{
+              backgroundColor: '#1e293b',
+              borderTopLeftRadius: 20,
+              borderTopRightRadius: 20,
+              padding: 16,
+              paddingBottom: lotModalKeyboardHeight > 0 ? 16 : Math.max(insets.bottom, 20) + 12,
+              gap: 12,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 15, fontWeight: '800', color: '#c4b5fd' }}>Chọn / Đổi Số Lô</Text>
+                <Text style={{ fontSize: 11, color: '#94a3b8' }} numberOfLines={1}>
+                  {lotModalProduct?.name || ''}
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setLotModalProduct(null)} style={{ padding: 6 }}>
+                <Ionicons name="close" size={20} color="#94a3b8" />
+              </TouchableOpacity>
+            </View>
+            <TextInput
+              value={lotModalInput}
+              onChangeText={setLotModalInput}
+              placeholder="Nhập số lô (ví dụ: L015DD260-TN)..."
+              placeholderTextColor="#64748b"
+              autoFocus
+              style={{
+                backgroundColor: '#0f172a',
+                borderWidth: 1,
+                borderColor: '#7c3aed',
+                borderRadius: 10,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                color: '#f8fafc',
+                fontSize: 14,
+                fontWeight: '700',
+              }}
+            />
+            {knownLotCodes.length > 0 && (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                {knownLotCodes.map(c => (
+                  <TouchableOpacity
+                    key={c}
+                    onPress={() => {
+                      if (lotModalProduct) {
+                        setSelectedLotMap(prev => ({ ...prev, [lotModalProduct.id]: c }));
+                      }
+                      setLotModalProduct(null);
+                    }}
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                      backgroundColor: lotModalInput.trim() === c ? '#7c3aed' : 'rgba(139,92,246,0.18)',
+                      borderWidth: 1,
+                      borderColor: '#8b5cf6',
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: '700', color: '#ede9fe' }}>{c}</Text>
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            )}
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <TouchableOpacity
+                onPress={() => {
+                  if (lotModalProduct) {
+                    setSelectedLotMap(prev => ({ ...prev, [lotModalProduct.id]: '' }));
+                  }
+                  setLotModalProduct(null);
+                }}
+                style={{ flex: 1, paddingVertical: 11, borderRadius: 10, backgroundColor: 'rgba(244,63,94,0.18)', alignItems: 'center' }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '700', color: '#fda4af' }}>Xóa lô</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setLotModalProduct(null)}
+                style={{ flex: 1, paddingVertical: 11, borderRadius: 10, backgroundColor: '#0f172a', alignItems: 'center' }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '700', color: '#94a3b8' }}>Hủy</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  if (lotModalProduct) {
+                    setSelectedLotMap(prev => ({ ...prev, [lotModalProduct.id]: lotModalInput.trim() }));
+                  }
+                  setLotModalProduct(null);
+                }}
+                style={{ flex: 1.4, paddingVertical: 11, borderRadius: 10, backgroundColor: '#7c3aed', alignItems: 'center' }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '800', color: '#fff' }}>Áp dụng</Text>
+              </TouchableOpacity>
+            </View>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* 6b. Modal Chỉnh ngày giờ Lần chốt ca tạm */}
+      <EditSubShiftModal
+        visible={editingSubShift !== null}
+        subShift={editingSubShift}
+        subShifts={subShifts}
+        allJournals={allJournals}
+        onClose={() => setEditingSubShift(null)}
+        onSubmit={handleUpdateSubShiftSubmit}
       />
 
       {/* 7. Modal Xem chi tiết báo cáo công việc đã hoàn thành */}

@@ -11,6 +11,7 @@ import {
   ActivityIndicator,
   ScrollView,
   Alert,
+  Keyboard,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -52,6 +53,22 @@ export default function InterimCloseModal({
   const [offlineError, setOfflineError] = useState<string | null>(null);
   const [status, setStatus] = useState<InterimCloseStatus | null>(null);
   const [keepWaiting, setKeepWaiting] = useState(false);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  useEffect(() => {
+    const showSub = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      e => setKeyboardHeight(e.endCoordinates?.height || 0)
+    );
+    const hideSub = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => setKeyboardHeight(0)
+    );
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   const currentUserId = user?.id ? String(user.id) : '';
   const currentUserName = (user?.full_name || user?.email || '').trim().toLowerCase();
@@ -216,7 +233,7 @@ export default function InterimCloseModal({
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <TouchableWithoutFeedback onPress={onClose}>
-        <View style={styles.overlay}>
+        <View style={[styles.overlay, { paddingBottom: keyboardHeight }]}>
           <TouchableWithoutFeedback>
             <View
               style={[
@@ -470,7 +487,7 @@ export default function InterimCloseModal({
               </ScrollView>
             </View>
           </TouchableWithoutFeedback>
-          <ModalNavBarSpacer />
+          {keyboardHeight === 0 && <ModalNavBarSpacer />}
         </View>
       </TouchableWithoutFeedback>
     </Modal>
