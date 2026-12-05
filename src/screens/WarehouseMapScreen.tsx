@@ -52,7 +52,7 @@ const QUICK_POSITION_NOTES_ANDROID = [
 
 export type DateFilterType = 'packaging_date' | 'peeling_date' | 'raw_material_date' | 'inbound_date';
 
-export type WarehouseSearchMode = 'all' | 'name' | 'code' | 'tag' | 'stt';
+export type WarehouseSearchMode = 'all' | 'name' | 'code' | 'stamp' | 'tag' | 'stt';
 
 export const WAREHOUSE_SEARCH_MODES: {
   id: WarehouseSearchMode;
@@ -82,9 +82,17 @@ export const WAREHOUSE_SEARCH_MODES: {
     id: 'code',
     label: 'Theo Mã',
     shortLabel: 'Theo Mã',
-    placeholder: 'Nhập SKU, mã LOT, mã vị trí...',
+    placeholder: 'Nhập SKU, mã LOT, mã vị trí, con dấu...',
     icon: 'barcode-outline',
-    subHint: 'SKU, mã LOT, vị trí',
+    subHint: 'SKU, mã LOT, vị trí, con dấu',
+  },
+  {
+    id: 'stamp',
+    label: 'Theo Lô / Con dấu',
+    shortLabel: 'Con dấu / Lô',
+    placeholder: 'Dãy số con dấu / mã lô (VD: 102010402001-0 & 2051229112600066)...',
+    icon: 'qr-code-outline',
+    subHint: 'Dòng 1, Dòng 2, mã lô (hỗ trợ &)',
   },
   {
     id: 'tag',
@@ -212,6 +220,7 @@ export interface PositionItem {
   material_zone?: string | null;
   production_code?: string | null;
   batch_code?: string | null;
+  stamp_codes?: string[];
   production_place?: string | null;
   extra_info?: string | null;
   quantity?: number | null;
@@ -3224,47 +3233,102 @@ export default function WarehouseMapScreen({
             matched.push({ pos: p, score: bestScore || 100 });
           }
         } else if (searchMode === 'code') {
-          // CHẾ ĐỘ: THEO MÃ (SKU, MÃ LOT, MÃ VỊ TRÍ, BATCH CODE...)
-          const qCleanNorm = normalizeSearchString(q, true);
-          const posCodeNorm = normalizeSearchString(p.code, true);
-          const lotCodeNorm = p.lot_code ? normalizeSearchString(p.lot_code, true) : '';
-          const prodCodeNorm = p.production_code ? normalizeSearchString(p.production_code, true) : '';
-          const batchCodeNorm = p.batch_code ? normalizeSearchString(p.batch_code, true) : '';
-          const skuNorm = p.sku ? normalizeSearchString(p.sku, true) : '';
+          // CHẾ ĐỘ: THEO MÃ (SKU, MÃ LOT, MÃ VỊ TRÍ, BATCH CODE, CON DẤU - hỗ trợ '&' và ';')
+          const matchCodePart = (partRaw: string): number => {
+            const qCleanNorm = normalizeSearchString(partRaw, true);
+            if (!qCleanNorm) return 0;
+            const posCodeNorm = normalizeSearchString(p.code, true);
+            const lotCodeNorm = p.lot_code ? normalizeSearchString(p.lot_code, true) : '';
+            const prodCodeNorm = p.production_code ? normalizeSearchString(p.production_code, true) : '';
+            const batchCodeNorm = p.batch_code ? normalizeSearchString(p.batch_code, true) : '';
+            const skuNorm = p.sku ? normalizeSearchString(p.sku, true) : '';
+            const stampList = Array.isArray(p.stamp_codes) ? p.stamp_codes : [];
 
-          let isCodeMatch = false;
-          let score = 0;
+            if (posCodeNorm.includes(qCleanNorm)) return posCodeNorm === qCleanNorm ? 4000 : 2500;
+            if (lotCodeNorm && lotCodeNorm.includes(qCleanNorm)) return lotCodeNorm === qCleanNorm ? 3800 : 2200;
+            if (stampList.some(sc => normalizeSearchString(sc, true).includes(qCleanNorm))) {
+              return stampList.some(sc => normalizeSearchString(sc, true) === qCleanNorm) ? 3900 : 2400;
+            }
+            if (skuNorm && skuNorm.includes(qCleanNorm)) return skuNorm === qCleanNorm ? 3500 : 2000;
+            if (prodCodeNorm && prodCodeNorm.includes(qCleanNorm)) return prodCodeNorm === qCleanNorm ? 3200 : 1800;
+            if (batchCodeNorm && batchCodeNorm.includes(qCleanNorm)) return batchCodeNorm === qCleanNorm ? 3000 : 1600;
 
-          if (posCodeNorm.includes(qCleanNorm)) {
-            isCodeMatch = true;
-            score = posCodeNorm === qCleanNorm ? 4000 : 2500;
-          } else if (lotCodeNorm && lotCodeNorm.includes(qCleanNorm)) {
-            isCodeMatch = true;
-            score = lotCodeNorm === qCleanNorm ? 3800 : 2200;
-          } else if (skuNorm && skuNorm.includes(qCleanNorm)) {
-            isCodeMatch = true;
-            score = skuNorm === qCleanNorm ? 3500 : 2000;
-          } else if (prodCodeNorm && prodCodeNorm.includes(qCleanNorm)) {
-            isCodeMatch = true;
-            score = prodCodeNorm === qCleanNorm ? 3200 : 1800;
-          } else if (batchCodeNorm && batchCodeNorm.includes(qCleanNorm)) {
-            isCodeMatch = true;
-            score = batchCodeNorm === qCleanNorm ? 3000 : 1600;
-          } else {
-            // Kiểm tra SKU từng dòng con nếu là pallet hỗn hợp
             const subItems = getPositionProductItems(p);
             for (let sIdx = 0; sIdx < subItems.length; sIdx++) {
               const subSku = subItems[sIdx].sku ? normalizeSearchString(subItems[sIdx].sku!, true) : '';
               if (subSku && subSku.includes(qCleanNorm)) {
-                isCodeMatch = true;
-                score = subSku === qCleanNorm ? 3500 : 2000;
+                return subSku === qCleanNorm ? 3500 : 2000;
+              }
+            }
+            return 0;
+          };
+
+          const orGroups = q.split(';').map(g => g.trim()).filter(Boolean);
+          let bestScore = 0;
+          for (const group of orGroups) {
+            const andParts = group.split('&').map(part => part.trim()).filter(Boolean);
+            if (andParts.length === 0) continue;
+            let groupMinScore = Infinity;
+            let allMatched = true;
+            for (const part of andParts) {
+              const sc = matchCodePart(part);
+              if (sc <= 0) {
+                allMatched = false;
                 break;
               }
+              if (sc < groupMinScore) groupMinScore = sc;
+            }
+            if (allMatched && groupMinScore > bestScore) {
+              bestScore = groupMinScore;
             }
           }
 
-          if (isCodeMatch) {
-            matched.push({ pos: p, score });
+          if (bestScore > 0) {
+            matched.push({ pos: p, score: bestScore });
+          }
+        } else if (searchMode === 'stamp') {
+          // CHẾ ĐỘ: THEO LÔ / CON DẤU (Dòng 1, Dòng 2, mã lô thùng, mã LOT pallet/SX - hỗ trợ '&' và ';')
+          const stampList = Array.isArray(p.stamp_codes) ? p.stamp_codes : [];
+          const lotCodeNorm = p.lot_code ? normalizeSearchString(p.lot_code, true) : '';
+          const prodCodeNorm = p.production_code ? normalizeSearchString(p.production_code, true) : '';
+          const batchCodeNorm = p.batch_code ? normalizeSearchString(p.batch_code, true) : '';
+
+          const matchStampPart = (partRaw: string): number => {
+            const partNorm = normalizeSearchString(partRaw, true);
+            if (!partNorm) return 0;
+            for (let sIdx = 0; sIdx < stampList.length; sIdx++) {
+              const scNorm = normalizeSearchString(stampList[sIdx], true);
+              if (scNorm === partNorm) return 4500;
+              if (scNorm.includes(partNorm)) return 3200;
+            }
+            if (lotCodeNorm && lotCodeNorm.includes(partNorm)) return lotCodeNorm === partNorm ? 4000 : 2600;
+            if (prodCodeNorm && prodCodeNorm.includes(partNorm)) return prodCodeNorm === partNorm ? 3800 : 2400;
+            if (batchCodeNorm && batchCodeNorm.includes(partNorm)) return batchCodeNorm === partNorm ? 3400 : 2200;
+            return 0;
+          };
+
+          const orGroups = q.split(';').map(g => g.trim()).filter(Boolean);
+          let bestScore = 0;
+          for (const group of orGroups) {
+            const andParts = group.split('&').map(part => part.trim()).filter(Boolean);
+            if (andParts.length === 0) continue;
+            let groupMinScore = Infinity;
+            let allMatched = true;
+            for (const part of andParts) {
+              const sc = matchStampPart(part);
+              if (sc <= 0) {
+                allMatched = false;
+                break;
+              }
+              if (sc < groupMinScore) groupMinScore = sc;
+            }
+            if (allMatched && groupMinScore > bestScore) {
+              bestScore = groupMinScore;
+            }
+          }
+
+          if (bestScore > 0) {
+            matched.push({ pos: p, score: bestScore });
           }
         } else if (searchMode === 'tag') {
           // CHẾ ĐỘ: THEO MÃ PHỤ (TAG) - Hỗ trợ gõ trực tiếp Mã phụ HOẶC gõ Tên sản phẩm để lọc các vị trí có Tag của sản phẩm đó
@@ -3300,18 +3364,32 @@ export default function WarehouseMapScreen({
             matched.push({ pos: p, score });
           }
         } else if (searchMode === 'stt') {
-          // CHẾ ĐỘ: THEO STT CỦA LOT
+          // CHẾ ĐỘ: THEO STT CỦA LOT (hỗ trợ nhiều STT cách nhau bằng ';', VD: G86 ; G143)
           if (p.stt) {
             const rawStt = String(p.stt).trim();
             const sttNorm = normalizeSearchString(rawStt, true);
-            const cleanQ = normalizeSearchString(q.replace(/^(#|stt[:\s-#]*)/i, '').trim(), true);
+            const sttParts = q
+              .split(';')
+              .map(part => normalizeSearchString(part.replace(/^(#|stt[:\s-#]*)/i, '').trim(), true))
+              .filter(Boolean);
 
-            if (!cleanQ || sttNorm === cleanQ) {
-              matched.push({ pos: p, score: 5000 });
-            } else if (sttNorm.startsWith(cleanQ)) {
-              matched.push({ pos: p, score: 3800 });
-            } else if (sttNorm.includes(cleanQ)) {
-              matched.push({ pos: p, score: 2600 });
+            let bestScore = 0;
+            if (sttParts.length === 0) {
+              bestScore = 5000;
+            } else {
+              for (const cleanQ of sttParts) {
+                if (sttNorm === cleanQ) {
+                  bestScore = Math.max(bestScore, 5000);
+                } else if (sttNorm.startsWith(cleanQ)) {
+                  bestScore = Math.max(bestScore, 3800);
+                } else if (sttNorm.includes(cleanQ)) {
+                  bestScore = Math.max(bestScore, 2600);
+                }
+              }
+            }
+
+            if (bestScore > 0) {
+              matched.push({ pos: p, score: bestScore });
             }
           }
         } else {

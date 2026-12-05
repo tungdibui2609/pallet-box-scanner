@@ -259,20 +259,39 @@ export function matchPalletSearch(pallet: any, query: string): boolean {
   if (!pallet) return false;
 
   const rawQ = query.trim();
+
+  // Hỗ trợ kết hợp nhiều điều kiện bằng ';' (HOẶC) và '&' (VÀ)
+  // VD: "102010402001-0 & 2051229112600066", "monthong C & 2051229112600066", "G86 ; G143"
+  if (rawQ.includes(';') || rawQ.includes('&')) {
+    const orGroups = rawQ.split(';').map(g => g.trim()).filter(Boolean);
+    if (orGroups.length > 0) {
+      return orGroups.some(group => {
+        const andParts = group.split('&').map(p => p.trim()).filter(Boolean);
+        if (andParts.length === 0) return false;
+        return andParts.every(part => matchPalletSearch(pallet, part));
+      });
+    }
+  }
+
   const qNorm = rawQ.toLowerCase().normalize('NFC');
   const qUnacc = normalizeSearchString(rawQ, true);
 
   const stt = String(pallet.stt || '').trim();
   const lotCode = String(pallet.lot_code || '').trim();
+  const prodCode = String(pallet.production_code || '').trim();
+  const batchCode = String(pallet.batch_code || '').trim();
   const prodName = String(pallet.product_name || '').trim();
   const sku = String(pallet.sku || '').trim();
   const aliases = String(pallet.product_aliases || pallet.aliases || '').trim();
   const locationCode = String(pallet.location_code || pallet.code || '').trim();
   const tag = Array.isArray(pallet.tags) ? pallet.tags.join(' ') : String(pallet.tag || '').trim();
   const notes = String(pallet.notes || '').trim();
+  const stampCodes: string[] = Array.isArray(pallet.stamp_codes) ? pallet.stamp_codes : [];
 
   const sttUnacc = normalizeSearchString(stt, true);
   const lotUnacc = normalizeSearchString(lotCode, true);
+  const prodCodeUnacc = normalizeSearchString(prodCode, true);
+  const batchCodeUnacc = normalizeSearchString(batchCode, true);
   const locUnacc = normalizeSearchString(locationCode, true);
   const tagUnacc = normalizeSearchString(tag, true);
 
@@ -283,12 +302,15 @@ export function matchPalletSearch(pallet: any, query: string): boolean {
     return Boolean(sttUnacc && sttUnacc.includes(cleanSttQ));
   }
 
-  // 1. Khớp trực tiếp trên STT, LOT Code, Vị trí kho và Tag (nhanh nhất)
+  // 1. Khớp trực tiếp trên STT, LOT Code, Mã con dấu/thùng, Vị trí kho và Tag (nhanh nhất)
   if (
     (sttUnacc && sttUnacc.includes(qUnacc)) ||
     (lotUnacc && lotUnacc.includes(qUnacc)) ||
+    (prodCodeUnacc && prodCodeUnacc.includes(qUnacc)) ||
+    (batchCodeUnacc && batchCodeUnacc.includes(qUnacc)) ||
     (locUnacc && locUnacc.includes(qUnacc)) ||
-    (tagUnacc && tagUnacc.includes(qUnacc))
+    (tagUnacc && tagUnacc.includes(qUnacc)) ||
+    (stampCodes.length > 0 && stampCodes.some(sc => normalizeSearchString(String(sc || ''), true).includes(qUnacc)))
   ) {
     return true;
   }

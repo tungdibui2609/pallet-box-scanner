@@ -1354,7 +1354,40 @@ export async function syncWarehouseMapOffline(): Promise<{
         );
       }
 
-      const chunkResults = await Promise.all(chunkPromises);
+      const stampCodesMap = new Map<string, Set<string>>();
+      const fetchAllBoxLabelStamps = async () => {
+        const PAGE_SIZE = 1000;
+        let from = 0;
+        while (true) {
+          const { data, error } = await client
+            .from('box_labels')
+            .select('id, lot_id, finished_lot_code, semi_finished_lot_code, stamp_line1:metadata->>stamp_line1, stamp_line2:metadata->>stamp_line2, lots!inner(system_code)')
+            .not('lot_id', 'is', null)
+            .eq('lots.system_code', 'KHO_DONG_LANH')
+            .order('id', { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (error || !data || data.length === 0) break;
+          data.forEach((bl: any) => {
+            if (!bl?.lot_id) return;
+            let set = stampCodesMap.get(bl.lot_id);
+            if (!set) {
+              set = new Set<string>();
+              stampCodesMap.set(bl.lot_id, set);
+            }
+            [bl.stamp_line1, bl.stamp_line2, bl.finished_lot_code, bl.semi_finished_lot_code].forEach((v: any) => {
+              const s = typeof v === 'string' ? v.trim() : '';
+              if (s) set!.add(s);
+            });
+          });
+          if (data.length < PAGE_SIZE) break;
+          from += PAGE_SIZE;
+        }
+      };
+
+      const [chunkResults] = await Promise.all([
+        Promise.all(chunkPromises),
+        fetchAllBoxLabelStamps().catch(() => {})
+      ]);
       chunkResults.forEach((res: any) => {
         if (res.data) {
           res.data.forEach((l: any) => {
@@ -1474,6 +1507,7 @@ export async function syncWarehouseMapOffline(): Promise<{
               material_zone: cleanMaterialZone,
               production_code: l.production_code || l.metadata?.production_code || null,
               batch_code: l.batch_code || l.metadata?.batch_code || null,
+              stamp_codes: Array.from(stampCodesMap.get(l.id) || []),
               production_place: prodPlace,
               extra_info: l.metadata?.extra_info || l.notes || null,
               quantity: itemsTotalQty !== null ? itemsTotalQty : (l.quantity ?? null)
@@ -1533,6 +1567,7 @@ export async function syncWarehouseMapOffline(): Promise<{
         material_zone: lotInfo?.material_zone || null,
         production_code: lotInfo?.production_code || null,
         batch_code: lotInfo?.batch_code || null,
+        stamp_codes: lotInfo?.stamp_codes || [],
         production_place: lotInfo?.production_place || null,
         extra_info: lotInfo?.extra_info || null,
         quantity: lotInfo?.quantity || null,
