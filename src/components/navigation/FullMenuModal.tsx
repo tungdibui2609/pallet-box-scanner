@@ -20,6 +20,8 @@ export type AppTab =
   | 'stamp_scanner'
   | 'operations'
   | 'inventory'
+  | 'document_scan'
+  | 'ai_chat'
   | 'warehouse_map'
   | 'work'
   | 'pallets'
@@ -133,6 +135,22 @@ export const FullMenuModal: React.FC<FullMenuModalProps> = ({
           icon: 'clipboard',
           color: '#10b981',
           bgColor: 'rgba(16, 185, 129, 0.15)',
+        },
+        {
+          tab: 'document_scan',
+          label: 'Scan Tài Liệu (Drive)',
+          desc: 'Quét giấy từ máy scan NAPS2 & lưu PDF lên Google Drive',
+          icon: 'document-text',
+          color: '#3b82f6',
+          bgColor: 'rgba(59, 130, 246, 0.15)',
+        },
+        {
+          tab: 'ai_chat',
+          label: 'Trợ Lý Kho',
+          desc: 'Tra tồn kho, nhật ký nhập xuất, đọc ảnh hóa đơn & xuất Excel',
+          icon: 'sparkles',
+          color: '#8b5cf6',
+          bgColor: 'rgba(139, 92, 246, 0.15)',
         },
       ],
     },

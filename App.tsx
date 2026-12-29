@@ -7,6 +7,8 @@ import StampScannerScreen from './src/screens/StampScannerScreen';
 import PalletListScreen from './src/screens/PalletListScreen';
 import WarehouseMapScreen from './src/screens/WarehouseMapScreen';
 import InventoryScreen from './src/screens/InventoryScreen';
+import DocumentScanScreen from './src/screens/DocumentScanScreen';
+import AiChatScreen from './src/screens/AiChatScreen';
 import OperationsDataScreen from './src/screens/OperationsDataScreen';
 import WorkScreen from './src/screens/WorkScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
@@ -17,7 +19,7 @@ import { triggerBackgroundAutoSync } from './src/services/autoSync';
 import { FullMenuModal } from './src/components/navigation/FullMenuModal';
 import OperationWatermarkOverlay from './src/components/operations/OperationWatermarkOverlay';
 
-type AppTab = 'scanner' | 'stamp_scanner' | 'operations' | 'inventory' | 'warehouse_map' | 'work' | 'pallets' | 'settings';
+type AppTab = 'scanner' | 'stamp_scanner' | 'operations' | 'inventory' | 'document_scan' | 'ai_chat' | 'warehouse_map' | 'work' | 'pallets' | 'settings';
 
 // Màu nhấn của từng tab trên thanh Menu thương hiệu (nền indigo đậm ở cả 2 theme)
 const NAV_ACTIVE = {
@@ -42,6 +44,8 @@ function AppContent() {
     warehouse_map: false,
     work: false,
     inventory: false,
+    document_scan: false,
+    ai_chat: false,
     pallets: false,
   });
 
@@ -220,6 +224,26 @@ function AppContent() {
             <TabThemeScope tab="inventory">
               <InventoryScreen
                 isActive={currentTab === 'inventory'}
+              />
+            </TabThemeScope>
+          )}
+        </View>
+        {/* Keep-Alive cho Scan Tài Liệu (NAPS2 -> Google Drive) */}
+        <View style={[styles.tabKeepAlive, currentTab !== 'document_scan' && styles.tabHidden]}>
+          {visitedTabs.document_scan && (
+            <TabThemeScope tab="document_scan">
+              <DocumentScanScreen
+                isActive={currentTab === 'document_scan'}
+              />
+            </TabThemeScope>
+          )}
+        </View>
+        {/* Keep-Alive cho Trợ Lý AI Kho (/ai-chat) */}
+        <View style={[styles.tabKeepAlive, currentTab !== 'ai_chat' && styles.tabHidden]}>
+          {visitedTabs.ai_chat && (
+            <TabThemeScope tab="ai_chat">
+              <AiChatScreen
+                isActive={currentTab === 'ai_chat'}
               />
             </TabThemeScope>
           )}

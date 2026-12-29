@@ -24,6 +24,9 @@ import {
   getInterimCloseStatus,
   confirmInterimClose,
   cancelMyInterimClose,
+  getScopedSimplePlansForSubShift,
+  linkSubShiftToSimplePlan,
+  SimplePlanOptionLite,
 } from '../../services/operationsService';
 import { LocalPickedImage, uploadOperationImages } from '../../services/operationImagesService';
 import OperationImagePickerBar from './OperationImagePickerBar';
@@ -54,6 +57,8 @@ export default function InterimCloseModal({
   const [status, setStatus] = useState<InterimCloseStatus | null>(null);
   const [keepWaiting, setKeepWaiting] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const [childPlanOptions, setChildPlanOptions] = useState<SimplePlanOptionLite[]>([]);
+  const [selectedSubPlanId, setSelectedSubPlanId] = useState('');
 
   useEffect(() => {
     const showSub = Keyboard.addListener(
@@ -116,7 +121,11 @@ export default function InterimCloseModal({
     setImages([]);
     setKeepWaiting(false);
     setSubmitting(false);
+    setSelectedSubPlanId('');
     void loadStatusOnline();
+    void getScopedSimplePlansForSubShift(shift.simple_plan_id || null).then(opts =>
+      setChildPlanOptions(opts)
+    );
   }, [visible, shift, loadStatusOnline]);
 
   if (!shift) return null;
@@ -155,6 +164,10 @@ export default function InterimCloseModal({
         forceFinalize,
         keepWaiting: !forceFinalize && keepWaiting,
       });
+
+      if (result.status === 'finalized' && selectedSubPlanId && result.sub_shift?.id) {
+        await linkSubShiftToSimplePlan(result.sub_shift.id, selectedSubPlanId).catch(() => {});
+      }
 
       if (images.length > 0) {
         await uploadOperationImages({
@@ -407,6 +420,70 @@ export default function InterimCloseModal({
                               Đợi thêm đồng nghiệp trong kho (nếu có người làm chung nhưng chưa mở mạng đồng bộ)
                             </Text>
                           </TouchableOpacity>
+                        )}
+
+                        {childPlanOptions.length > 0 && (
+                          <View style={styles.formGroup}>
+                            <Text style={[styles.label, { color: '#fbbf24' }]}>
+                              {shift.simple_plan_name
+                                ? `Kế hoạch con thuộc "${shift.simple_plan_name}" (tùy chọn)`
+                                : 'Gắn Kế hoạch cho đợt chốt tạm (tùy chọn)'}
+                            </Text>
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                              <TouchableOpacity
+                                onPress={() => setSelectedSubPlanId('')}
+                                activeOpacity={0.75}
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 6,
+                                  borderRadius: 10,
+                                  borderWidth: 1,
+                                  borderColor: selectedSubPlanId === '' ? '#f59e0b' : '#334155',
+                                  backgroundColor:
+                                    selectedSubPlanId === '' ? 'rgba(245, 158, 11, 0.2)' : '#1e293b',
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: '700',
+                                    color: selectedSubPlanId === '' ? '#fde68a' : '#cbd5e1',
+                                  }}
+                                >
+                                  {shift.simple_plan_name ? `Dùng chung (${shift.simple_plan_name})` : 'Không gắn'}
+                                </Text>
+                              </TouchableOpacity>
+                              {childPlanOptions.map(p => {
+                                const active = selectedSubPlanId === p.id;
+                                return (
+                                  <TouchableOpacity
+                                    key={p.id}
+                                    onPress={() => setSelectedSubPlanId(active ? '' : p.id)}
+                                    activeOpacity={0.75}
+                                    style={{
+                                      paddingHorizontal: 10,
+                                      paddingVertical: 6,
+                                      borderRadius: 10,
+                                      borderWidth: 1,
+                                      borderColor: active ? '#f59e0b' : '#334155',
+                                      backgroundColor: active ? 'rgba(245, 158, 11, 0.25)' : '#1e293b',
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: 11,
+                                        fontWeight: '700',
+                                        color: active ? '#fde68a' : '#e2e8f0',
+                                      }}
+                                      numberOfLines={1}
+                                    >
+                                      {p.name} ({p.code})
+                                    </Text>
+                                  </TouchableOpacity>
+                                );
+                              })}
+                            </View>
+                          </View>
                         )}
 
                         <View style={styles.formGroup}>

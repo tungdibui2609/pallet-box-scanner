@@ -18,6 +18,7 @@ import {
   SubShift,
   reopenShift,
   deleteShift,
+  extractLotCodeFromNotes,
 } from '../../services/operationsService';
 import OperationImagesModal, { JournalImageTarget } from './OperationImagesModal';
 import {
@@ -96,6 +97,7 @@ function cleanUserNotes(notes?: string | null): string {
     .replace(/\[CV_ID:\s*[^\]]+\]/gi, '')
     .replace(/\[PID:\s*[^\]]+\]/gi, '')
     .replace(/\[SKU:\s*[^\]]*\]/gi, '')
+    .replace(/\[LOT:\s*[^\]]*\]/gi, '')
     .replace(/\[CV:\s*[^\]]+\]/gi, '')
     .replace(/Nhập kho|Xuất kho/gi, '')
     .replace(/^[\s-]+/, '')
@@ -250,22 +252,81 @@ export default function PastShiftDetailModal({
     return Object.values(unitMap);
   }, [journals]);
 
-  // Tổng hợp theo Mặt hàng (Hook)
+  // Tổng hợp theo Mặt hàng (1 dòng tổng/SP + phân rã theo Số Lô & Ghi chú, kể cả dòng vừa có Lô vừa có Ghi chú)
   const productSummaryList = useMemo(() => {
-    const prodMap: Record<string, { name: string; unit: string; inQty: number; outQty: number }> = {};
+    type NoteBucket = { note: string; inQty: number; outQty: number };
+    type LotBucket = {
+      lotCode: string;
+      inQty: number;
+      outQty: number;
+      notesMap: Record<string, NoteBucket>;
+    };
+    const prodMap: Record<
+      string,
+      {
+        name: string;
+        unit: string;
+        inQty: number;
+        outQty: number;
+        lotsMap: Record<string, LotBucket>;
+        unassignedNotesMap: Record<string, NoteBucket>;
+      }
+    > = {};
     (journals || []).forEach(j => {
       const name = (j.item_name || '').trim();
       if (!name) return;
       const rawUnit = (j.unit || 'Thùng (20kg)').trim();
       const u = standardizeUnitLabel(rawUnit);
       const key = `${name}___${u}`;
-      if (!prodMap[key]) prodMap[key] = { name, unit: u, inQty: 0, outQty: 0 };
+      if (!prodMap[key]) {
+        prodMap[key] = { name, unit: u, inQty: 0, outQty: 0, lotsMap: {}, unassignedNotesMap: {} };
+      }
       const isImport = j.to_department === 'Kho' || (j.notes && j.notes.includes('Nhập kho'));
       const qty = Number(j.quantity_sent || (j as any).result_quantity || 0);
       if (isImport) prodMap[key].inQty += qty;
       else prodMap[key].outQty += qty;
+
+      const lotCode = extractLotCodeFromNotes(j.notes);
+      const userNote = cleanUserNotes(j.notes);
+
+      if (lotCode) {
+        const lKey = lotCode.toLowerCase();
+        if (!prodMap[key].lotsMap[lKey]) {
+          prodMap[key].lotsMap[lKey] = { lotCode, inQty: 0, outQty: 0, notesMap: {} };
+        }
+        if (isImport) prodMap[key].lotsMap[lKey].inQty += qty;
+        else prodMap[key].lotsMap[lKey].outQty += qty;
+
+        if (userNote) {
+          const nKey = userNote.toLowerCase();
+          if (!prodMap[key].lotsMap[lKey].notesMap[nKey]) {
+            prodMap[key].lotsMap[lKey].notesMap[nKey] = { note: userNote, inQty: 0, outQty: 0 };
+          }
+          if (isImport) prodMap[key].lotsMap[lKey].notesMap[nKey].inQty += qty;
+          else prodMap[key].lotsMap[lKey].notesMap[nKey].outQty += qty;
+        }
+      } else if (userNote) {
+        const nKey = userNote.toLowerCase();
+        if (!prodMap[key].unassignedNotesMap[nKey]) {
+          prodMap[key].unassignedNotesMap[nKey] = { note: userNote, inQty: 0, outQty: 0 };
+        }
+        if (isImport) prodMap[key].unassignedNotesMap[nKey].inQty += qty;
+        else prodMap[key].unassignedNotesMap[nKey].outQty += qty;
+      }
     });
-    return Object.values(prodMap);
+    return Object.values(prodMap).map(item => ({
+      name: item.name,
+      unit: item.unit,
+      inQty: item.inQty,
+      outQty: item.outQty,
+      lotBreakdown: Object.values(item.lotsMap).map(lb => ({
+        lotCode: lb.lotCode,
+        inQty: lb.inQty,
+        outQty: lb.outQty,
+        notedList: Object.values(lb.notesMap),
+      })),
+      unassignedNotes: Object.values(item.unassignedNotesMap),
+    }));
   }, [journals]);
 
   // Lọc nhật ký (Hook)
@@ -555,6 +616,96 @@ export default function PastShiftDetailModal({
                                     </TouchableOpacity>
                                   )}
                                 </View>
+                                {(row.lotBreakdown.length > 0 || row.unassignedNotes.length > 0) && (
+                                  <View style={{ marginTop: 5, gap: 4 }}>
+                                    {row.lotBreakdown.map((lb, lIdx) => (
+                                      <View
+                                        key={`${lb.lotCode}_${lIdx}`}
+                                        style={{
+                                          paddingHorizontal: 7,
+                                          paddingVertical: 4,
+                                          borderRadius: 7,
+                                          backgroundColor: 'rgba(139, 92, 246, 0.14)',
+                                          borderLeftWidth: 2.5,
+                                          borderLeftColor: '#8b5cf6',
+                                          gap: 3,
+                                        }}
+                                      >
+                                        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5 }}>
+                                          <Text style={{ fontSize: 10.5, color: '#a78bfa', fontWeight: '800' }}>
+                                            Lô: {lb.lotCode}
+                                          </Text>
+                                          {lb.inQty > 0 && (
+                                            <Text style={{ fontSize: 10.5, color: '#4ade80', fontWeight: '800' }}>
+                                              +{lb.inQty}
+                                            </Text>
+                                          )}
+                                          {lb.outQty > 0 && (
+                                            <Text style={{ fontSize: 10.5, color: '#f87171', fontWeight: '800' }}>
+                                              -{lb.outQty}
+                                            </Text>
+                                          )}
+                                        </View>
+                                        {lb.notedList.map((nItem, nIdx) => (
+                                          <View
+                                            key={`${nItem.note}_${nIdx}`}
+                                            style={{
+                                              flexDirection: 'row',
+                                              alignItems: 'center',
+                                              flexWrap: 'wrap',
+                                              gap: 4,
+                                              paddingLeft: 8,
+                                            }}
+                                          >
+                                            <Text style={{ fontSize: 10, color: '#fbbf24', fontWeight: '700' }}>
+                                              ↳ 💬 {nItem.note}:
+                                            </Text>
+                                            {nItem.inQty > 0 && (
+                                              <Text style={{ fontSize: 10, color: '#4ade80', fontWeight: '800' }}>
+                                                +{nItem.inQty}
+                                              </Text>
+                                            )}
+                                            {nItem.outQty > 0 && (
+                                              <Text style={{ fontSize: 10, color: '#f87171', fontWeight: '800' }}>
+                                                -{nItem.outQty}
+                                              </Text>
+                                            )}
+                                          </View>
+                                        ))}
+                                      </View>
+                                    ))}
+                                    {row.unassignedNotes.map((nItem, nIdx) => (
+                                      <View
+                                        key={`${nItem.note}_${nIdx}`}
+                                        style={{
+                                          flexDirection: 'row',
+                                          alignItems: 'center',
+                                          flexWrap: 'wrap',
+                                          gap: 4,
+                                          paddingHorizontal: 7,
+                                          paddingVertical: 3,
+                                          borderRadius: 6,
+                                          backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                                          alignSelf: 'flex-start',
+                                        }}
+                                      >
+                                        <Text style={{ fontSize: 10, color: '#fbbf24', fontWeight: '700' }}>
+                                          💬 {nItem.note}:
+                                        </Text>
+                                        {nItem.inQty > 0 && (
+                                          <Text style={{ fontSize: 10, color: '#4ade80', fontWeight: '800' }}>
+                                            +{nItem.inQty}
+                                          </Text>
+                                        )}
+                                        {nItem.outQty > 0 && (
+                                          <Text style={{ fontSize: 10, color: '#f87171', fontWeight: '800' }}>
+                                            -{nItem.outQty}
+                                          </Text>
+                                        )}
+                                      </View>
+                                    ))}
+                                  </View>
+                                )}
                               </View>
                               <Text style={[styles.summaryTd, { flex: 1, textAlign: 'right', color: '#4ade80', fontWeight: '800' }]}>+{row.inQty}</Text>
                               <Text style={[styles.summaryTd, { flex: 1, textAlign: 'right', color: '#f87171', fontWeight: '800' }]}>-{row.outQty}</Text>

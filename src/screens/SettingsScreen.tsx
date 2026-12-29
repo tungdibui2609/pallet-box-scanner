@@ -733,7 +733,7 @@ export default function SettingsScreen({ onBack }: { onBack: () => void }) {
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
               <View style={{ flex: 1 }}>
                 <Text style={{ color: colors.text, fontSize: 13.5, fontWeight: '700' }}>
-                  Tự động gửi AI dịch khi ghi âm xong
+                  Tự động dịch chữ khi ghi âm xong
                 </Text>
                 <Text style={{ color: colors.textMuted, fontSize: 11.5, marginTop: 1 }}>
                   Mặc định tắt: lưu máy nghe lại trước, bấm &quot;Dịch&quot; hoặc Đồng bộ sau

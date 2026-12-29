@@ -403,7 +403,7 @@ export default function PalletListScreen({
       const res = await triggerDecodeStampFromApp(idList);
       if (res.success) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        Alert.alert('Thành công', `Đã giải mã xong ${res.decodedCount || idList.length} con dấu bằng AI!`);
+        Alert.alert('Thành công', `Đã giải mã xong ${res.decodedCount || idList.length} con dấu!`);
         await loadStampQueue(true);
       } else {
         Alert.alert('Không thể giải mã', res.message || 'Lỗi khi giải mã con dấu');

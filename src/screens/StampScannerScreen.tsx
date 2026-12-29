@@ -1041,7 +1041,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
     }
     if (quickShots.length >= 3) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-      triggerSuccessBanner('Đã đủ 3 ảnh — bấm nút [Xong] bên dưới để gửi AI & sang Pallet mới!');
+      triggerSuccessBanner('Đã đủ 3 ảnh — bấm nút [Xong] bên dưới để gửi & sang Pallet mới!');
       return;
     }
     if (!cameraRef.current || isQuickCapturing || isScanning) return;
@@ -1158,7 +1158,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
 
       setActivePallet(null);
       setBoxes([]);
-      triggerSuccessBanner(`🚀 Đã gửi ${shots.length} ảnh Pallet ${completedCode} (${count} thùng) cho AI!`);
+      triggerSuccessBanner(`🚀 Đã gửi ${shots.length} ảnh Pallet ${completedCode} (${count} thùng)!`);
     } catch (e: any) {
       Alert.alert('Lỗi gửi nhanh', e?.message || 'Không thể hoàn tất Pallet');
     } finally {
@@ -4864,7 +4864,7 @@ export default function StampScannerScreen({ onNavigateToPallets }: { onNavigate
           ) : (
             <>
               <Ionicons name="cloud-upload-outline" size={14} color={isDark ? "#fbbf24" : "#ffffff"} />
-              <Text numberOfLines={1} style={styles.aiSendActionText}>Gửi AI</Text>
+              <Text numberOfLines={1} style={styles.aiSendActionText}>Gửi ảnh</Text>
             </>
           )}
         </TouchableOpacity>

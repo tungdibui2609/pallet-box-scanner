@@ -325,10 +325,10 @@ export default function WarehouseDraftListModal({
         }
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       } else {
-        Alert.alert('Không dịch được', 'AI không nghe rõ hoặc chưa có kết nối — file vẫn giữ trên máy.');
+        Alert.alert('Không dịch được', 'Không nghe rõ hoặc chưa có kết nối — file vẫn giữ trên máy.');
       }
     } catch {
-      Alert.alert('Lỗi kết nối', 'Không thể dịch AI lúc này — file vẫn được giữ an toàn trên máy.');
+      Alert.alert('Lỗi kết nối', 'Không thể dịch giọng nói lúc này — file vẫn được giữ an toàn trên máy.');
     } finally {
       setTranscribingVoiceKey(null);
     }
@@ -370,7 +370,7 @@ export default function WarehouseDraftListModal({
       if (!silent) {
         if (syncRes.syncedCount > 0) {
           Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-          Alert.alert('Dịch AI hoàn tất', `Đã dịch & lưu Drive ${syncRes.syncedCount} đoạn ghi âm!`);
+          Alert.alert('Dịch hoàn tất', `Đã dịch & lưu Drive ${syncRes.syncedCount} đoạn ghi âm!`);
         } else {
           Alert.alert('Chưa dịch được', 'Kiểm tra kết nối mạng hoặc Gemini API Key.');
         }

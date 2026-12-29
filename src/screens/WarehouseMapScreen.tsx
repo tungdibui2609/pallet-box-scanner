@@ -419,6 +419,9 @@ const MobileWarehouseSearchBar = React.memo(function MobileWarehouseSearchBar({
   onSetCollapsed,
   matchCount = 0,
   onClearAll,
+  onlyShowNoted = false,
+  onToggleOnlyShowNoted,
+  notedCount = 0,
 }: {
   uniqueProducts: UniqueProductItem[];
   uniqueStts: UniqueSttItem[];
@@ -452,6 +455,9 @@ const MobileWarehouseSearchBar = React.memo(function MobileWarehouseSearchBar({
   onSetCollapsed?: (collapsed: boolean) => void;
   matchCount?: number;
   onClearAll?: () => void;
+  onlyShowNoted?: boolean;
+  onToggleOnlyShowNoted?: () => void;
+  notedCount?: number;
 }) {
   const { isDark } = useTheme();
   const styles = useThemedStyles(baseStyles);
@@ -817,7 +823,25 @@ const MobileWarehouseSearchBar = React.memo(function MobileWarehouseSearchBar({
                   }}
                 >
                   <Text style={{ fontSize: 10, fontWeight: '800', color: '#fde68a' }} numberOfLines={1}>
-                    {selectedTags.length === 1 ? `🏷️ ${selectedTags[0]}` : `${selectedTags.length} Tag`}
+                    {selectedTags.length === 1
+                      ? (selectedTags[0] === '__NO_TAG__' ? 'Không mã phụ' : `🏷️ ${selectedTags[0]}`)
+                      : `${selectedTags.length} Tag`}
+                  </Text>
+                </View>
+              )}
+              {onlyShowNoted && (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: 6,
+                    backgroundColor: 'rgba(14, 165, 233, 0.2)',
+                    borderWidth: 1,
+                    borderColor: 'rgba(56, 189, 248, 0.5)',
+                  }}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: '800', color: '#7dd3fc' }} numberOfLines={1}>
+                    📝 Đã ghi chú
                   </Text>
                 </View>
               )}
@@ -1038,96 +1062,169 @@ const MobileWarehouseSearchBar = React.memo(function MobileWarehouseSearchBar({
 
       {/* ── HÀNG 2 NÚT BỘ LỌC RÕ RÀNG: ĐƠN VỊ TÍNH (ĐVT) & MÃ PHỤ (TAG) ── */}
       {((onSelectUnits && availableUnits && availableUnits.length > 0) ||
-        (onSelectTags && availableTags && availableTags.length > 0)) && (
-        <View style={{ flexDirection: 'row', gap: 8, marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#1e293b' }}>
-          {onSelectUnits && availableUnits && availableUnits.length > 0 && (
-            <TouchableOpacity
-              activeOpacity={0.8}
-              onPress={() => {
-                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                setShowSuggestions(false);
-                setActivePickerModal('unit');
-              }}
-              style={{
-                flex: 1,
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 6,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                borderRadius: 12,
-                borderWidth: 1,
-                backgroundColor: selectedUnits.length > 0 ? 'rgba(16, 185, 129, 0.2)' : '#0f172a',
-                borderColor: selectedUnits.length > 0 ? '#34d399' : '#334155',
-              }}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
-                <Ionicons name="scale-outline" size={14} color="#34d399" />
-                <Text
-                  numberOfLines={1}
+        (onSelectTags && availableTags && availableTags.length > 0) ||
+        onToggleOnlyShowNoted) && (
+        <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#1e293b', gap: 6 }}>
+          {((onSelectUnits && availableUnits && availableUnits.length > 0) ||
+            (onSelectTags && availableTags && availableTags.length > 0)) && (
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              {onSelectUnits && availableUnits && availableUnits.length > 0 && (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                    setShowSuggestions(false);
+                    setActivePickerModal('unit');
+                  }}
                   style={{
-                    fontSize: 12,
-                    fontWeight: '700',
-                    color: selectedUnits.length > 0 ? '#a7f3d0' : '#e2e8f0',
                     flex: 1,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    backgroundColor: selectedUnits.length > 0 ? 'rgba(16, 185, 129, 0.2)' : '#0f172a',
+                    borderColor: selectedUnits.length > 0 ? '#34d399' : '#334155',
                   }}
                 >
-                  <Text style={{ color: '#94a3b8', fontWeight: '600' }}>ĐVT: </Text>
-                  {selectedUnits.length === 0
-                    ? `Tất cả (${availableUnits.length})`
-                    : selectedUnits.length === 1
-                    ? selectedUnits[0]
-                    : `Đã chọn ${selectedUnits.length}`}
-                </Text>
-              </View>
-              <Ionicons name="chevron-down" size={14} color="#34d399" />
-            </TouchableOpacity>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+                    <Ionicons name="scale-outline" size={14} color="#34d399" />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '700',
+                        color: selectedUnits.length > 0 ? '#a7f3d0' : '#e2e8f0',
+                        flex: 1,
+                      }}
+                    >
+                      <Text style={{ color: '#94a3b8', fontWeight: '600' }}>ĐVT: </Text>
+                      {selectedUnits.length === 0
+                        ? `Tất cả (${availableUnits.length})`
+                        : selectedUnits.length === 1
+                        ? selectedUnits[0]
+                        : `Đã chọn ${selectedUnits.length}`}
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-down" size={14} color="#34d399" />
+                </TouchableOpacity>
+              )}
+
+              {onSelectTags && availableTags && availableTags.length > 0 && (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                    setShowSuggestions(false);
+                    setTagFilterSearch('');
+                    setActivePickerModal('tag');
+                  }}
+                  style={{
+                    flex: 1,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    backgroundColor: selectedTags.length > 0 ? 'rgba(251, 191, 36, 0.2)' : '#0f172a',
+                    borderColor: selectedTags.length > 0 ? '#fbbf24' : '#334155',
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+                    <Ionicons name="pricetag-outline" size={14} color="#fbbf24" />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '700',
+                        color: selectedTags.length > 0 ? '#fde68a' : '#e2e8f0',
+                        flex: 1,
+                      }}
+                    >
+                      <Text style={{ color: '#94a3b8', fontWeight: '600' }}>Mã phụ: </Text>
+                      {selectedTags.length === 0
+                        ? `Tất cả (${availableTags.length})`
+                        : selectedTags.length === 1
+                        ? (selectedTags[0] === '__NO_TAG__' ? 'Không có mã phụ' : selectedTags[0])
+                        : `Đã chọn ${selectedTags.length}`}
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-down" size={14} color="#fbbf24" />
+                </TouchableOpacity>
+              )}
+            </View>
           )}
 
-          {onSelectTags && availableTags && availableTags.length > 0 && (
+          {onToggleOnlyShowNoted && (
             <TouchableOpacity
               activeOpacity={0.8}
               onPress={() => {
                 Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                 setShowSuggestions(false);
-                setTagFilterSearch('');
-                setActivePickerModal('tag');
+                onToggleOnlyShowNoted();
               }}
               style={{
-                flex: 1,
                 flexDirection: 'row',
                 alignItems: 'center',
-                justifyContent: 'space-between',
+                justifyContent: 'center',
                 gap: 6,
                 paddingHorizontal: 10,
-                paddingVertical: 8,
+                paddingVertical: 7,
                 borderRadius: 12,
                 borderWidth: 1,
-                backgroundColor: selectedTags.length > 0 ? 'rgba(251, 191, 36, 0.2)' : '#0f172a',
-                borderColor: selectedTags.length > 0 ? '#fbbf24' : '#334155',
+                backgroundColor: onlyShowNoted
+                  ? '#0284c7'
+                  : notedCount > 0
+                  ? 'rgba(14, 165, 233, 0.16)'
+                  : '#0f172a',
+                borderColor: onlyShowNoted
+                  ? '#38bdf8'
+                  : notedCount > 0
+                  ? 'rgba(56, 189, 248, 0.55)'
+                  : '#334155',
               }}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
-                <Ionicons name="pricetag-outline" size={14} color="#fbbf24" />
-                <Text
-                  numberOfLines={1}
+              <Ionicons
+                name="document-text-outline"
+                size={14}
+                color={onlyShowNoted ? '#ffffff' : '#38bdf8'}
+              />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 12,
+                  fontWeight: '800',
+                  color: onlyShowNoted ? '#ffffff' : notedCount > 0 ? '#bae6fd' : '#cbd5e1',
+                }}
+              >
+                Vị trí đã ghi chú
+              </Text>
+              {notedCount > 0 && (
+                <View
                   style={{
-                    fontSize: 12,
-                    fontWeight: '700',
-                    color: selectedTags.length > 0 ? '#fde68a' : '#e2e8f0',
-                    flex: 1,
+                    paddingHorizontal: 6,
+                    paddingVertical: 1,
+                    borderRadius: 999,
+                    backgroundColor: onlyShowNoted ? '#ffffff' : 'rgba(56, 189, 248, 0.25)',
                   }}
                 >
-                  <Text style={{ color: '#94a3b8', fontWeight: '600' }}>Mã phụ: </Text>
-                  {selectedTags.length === 0
-                    ? `Tất cả (${availableTags.length})`
-                    : selectedTags.length === 1
-                    ? selectedTags[0]
-                    : `Đã chọn ${selectedTags.length}`}
-                </Text>
-              </View>
-              <Ionicons name="chevron-down" size={14} color="#fbbf24" />
+                  <Text
+                    style={{
+                      fontSize: 10,
+                      fontWeight: '900',
+                      color: onlyShowNoted ? '#0369a1' : '#bae6fd',
+                    }}
+                  >
+                    {notedCount}
+                  </Text>
+                </View>
+              )}
             </TouchableOpacity>
           )}
         </View>
@@ -1385,12 +1482,15 @@ const MobileWarehouseSearchBar = React.memo(function MobileWarehouseSearchBar({
                       const q = tagFilterSearch.trim();
                       if (!q) return true;
                       const nq = normalizeSearchString(q, true);
+                      const displayTag = t.tag === '__NO_TAG__' ? 'Không có mã phụ' : t.tag;
                       return (
-                        normalizeSearchString(t.tag, true).includes(nq) ||
+                        normalizeSearchString(displayTag, true).includes(nq) ||
                         t.productNames.some(pn => normalizeSearchString(pn, true).includes(nq))
                       );
                     })
                     .map(t => {
+                      const isNoTag = t.tag === '__NO_TAG__';
+                      const displayTag = isNoTag ? 'Không có mã phụ' : t.tag;
                       const isSel = isTagSelected(t.tag);
                       return (
                         <TouchableOpacity
@@ -1424,10 +1524,11 @@ const MobileWarehouseSearchBar = React.memo(function MobileWarehouseSearchBar({
                                 style={{
                                   fontSize: 14,
                                   fontWeight: isSel ? '900' : '700',
-                                  color: isSel ? '#fde68a' : '#f1f5f9',
+                                  fontStyle: isNoTag && !isSel ? 'italic' : 'normal',
+                                  color: isSel ? '#fde68a' : isNoTag ? '#cbd5e1' : '#f1f5f9',
                                 }}
                               >
-                                🏷️ {t.tag}
+                                {isNoTag ? '⊘ Không có mã phụ' : `🏷️ ${displayTag}`}
                               </Text>
                               {t.productNames.length > 0 && (
                                 <Text numberOfLines={1} style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
@@ -2225,8 +2326,27 @@ export default function WarehouseMapScreen({
 
   // Ghi chú vị trí trống (đồng bộ với systems.modules.position_notes)
   const [positionNotes, setPositionNotes] = useState<Record<string, string>>({});
+  const [onlyShowNoted, setOnlyShowNoted] = useState<boolean>(false);
+  const notedCount = useMemo(() => Object.keys(positionNotes).length, [positionNotes]);
   const [modalNoteInput, setModalNoteInput] = useState<string>('');
   const [savingPosNote, setSavingPosNote] = useState<boolean>(false);
+
+  const handleToggleOnlyShowNoted = useCallback(() => {
+    if (!onlyShowNoted && Object.keys(positionNotes).length === 0) {
+      setToastMsg({ text: '📝 Chưa có vị trí nào được ghi chú', type: 'warning' });
+      setTimeout(() => setToastMsg(null), 2500);
+      return;
+    }
+    setOnlyShowNoted(prev => {
+      const next = !prev;
+      if (next) {
+        setOnlyShowMatches(true);
+        setSearchTab('map');
+        setIsFilterOpen(false);
+      }
+      return next;
+    });
+  }, [onlyShowNoted, positionNotes]);
 
   const loadPositionNotes = useCallback(async () => {
     const cached = await getCachedPositionNotes('KHO_DONG_LANH');
@@ -2946,9 +3066,10 @@ export default function WarehouseMapScreen({
       filterEndDate ||
       (filterRegion && filterRegion !== 'all') ||
       selectedUnits.length > 0 ||
-      selectedTags.length > 0
+      selectedTags.length > 0 ||
+      onlyShowNoted
     );
-  }, [filterStartDate, filterEndDate, filterRegion, selectedUnits, selectedTags]);
+  }, [filterStartDate, filterEndDate, filterRegion, selectedUnits, selectedTags, onlyShowNoted]);
 
   const handleSetDatePreset = useCallback((preset: 'today' | 3 | 7 | 'this_month' | 'clear') => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -2984,6 +3105,7 @@ export default function WarehouseMapScreen({
     setFilterRegion('all');
     setSelectedUnits([]);
     setSelectedTags([]);
+    setOnlyShowNoted(false);
   }, []);
 
   const handleClearAllSearchAndFilters = useCallback(() => {
@@ -2995,6 +3117,7 @@ export default function WarehouseMapScreen({
     setFilterRegion('all');
     setSelectedUnits([]);
     setSelectedTags([]);
+    setOnlyShowNoted(false);
     setIsFilterOpen(false);
     setIsSearchCollapsed(false);
     setSearchTab('breakdown');
@@ -3105,7 +3228,7 @@ export default function WarehouseMapScreen({
     const hasUnitFilter = selectedUnits.length > 0;
     const hasTagFilter = selectedTags.length > 0;
 
-    if (!hasQuery && !hasDateFilter && !hasRegionFilter && !hasUnitFilter && !hasTagFilter) return [];
+    if (!hasQuery && !hasDateFilter && !hasRegionFilter && !hasUnitFilter && !hasTagFilter && !onlyShowNoted) return [];
 
     // Fast-path flags tính 1 lần duy nhất bên ngoài vòng lặp 7.820 vị trí
     const isExactProductQuery = hasQuery && exactProductNamesSet.has(q);
@@ -3125,10 +3248,21 @@ export default function WarehouseMapScreen({
     const matched: { pos: PositionItem; score: number }[] = [];
     for (let i = 0; i < positions.length; i++) {
       const p = positions[i];
+      const posNote = positionNotes[p.id] || '';
 
-      // Nếu đang lọc ngày/vùng/ĐVT/tag hoặc tìm sản phẩm/STT (không phải gõ mã vị trí K1...) -> bỏ qua ngay 5.800 ô trống!
-      if (!p.lot_id && (hasDateFilter || hasRegionFilter || hasUnitFilter || hasTagFilter || !isLikelyPositionCodeQuery)) {
+      if (onlyShowNoted && !posNote) {
         continue;
+      }
+
+      // Nếu đang lọc ngày/vùng/ĐVT/tag hoặc tìm sản phẩm/STT (không phải gõ mã vị trí K1... hay tìm ghi chú) -> bỏ qua ngay 5.800 ô trống!
+      if (!p.lot_id) {
+        if (hasDateFilter || hasRegionFilter || hasUnitFilter || hasTagFilter) {
+          continue;
+        }
+        const matchesPosNote = hasQuery && searchMode === 'all' && !!posNote && matchSearch(posNote, q);
+        if (!onlyShowNoted && !isLikelyPositionCodeQuery && !matchesPosNote) {
+          continue;
+        }
       }
 
       // 1. Lọc theo Ngày (Đóng gói / Sản xuất / Nguyên liệu / Nhập kho)
@@ -3156,12 +3290,15 @@ export default function WarehouseMapScreen({
         if (!matchedRegion) continue;
       }
 
-      // 2.5 Lọc theo Mã phụ (Tag) - OR giữa các tag đã chọn
+      // 2.5 Lọc theo Mã phụ (Tag) - OR giữa các tag đã chọn (hỗ trợ '__NO_TAG__')
       if (hasTagFilter && normTagFilterSet) {
-        const pTags = p.tags && Array.isArray(p.tags) ? p.tags : [];
-        const hasMatchedTag = pTags.some(
-          t => t && !String(t).startsWith('MERGED_') && normTagFilterSet.has(normalizeSearchString(String(t), true))
+        const includeNoTag = selectedTags.includes('__NO_TAG__');
+        const pTags = (p.tags && Array.isArray(p.tags) ? p.tags : []).filter(
+          t => t && !String(t).startsWith('MERGED_') && !String(t).startsWith('SPLIT_')
         );
+        const hasMatchedTag =
+          (includeNoTag && pTags.length === 0) ||
+          pTags.some(t => normTagFilterSet.has(normalizeSearchString(String(t), true)));
         if (!hasMatchedTag) continue;
       }
 
@@ -3427,6 +3564,8 @@ export default function WarehouseMapScreen({
               aliases: p.aliases
             });
             matched.push({ pos: p, score });
+          } else if (posNote && matchSearch(posNote, q)) {
+            matched.push({ pos: p, score: 1500 });
           }
         }
       } else {
@@ -3438,7 +3577,7 @@ export default function WarehouseMapScreen({
       matched.sort((a, b) => b.score - a.score);
     }
     return matched.map(m => m.pos);
-  }, [positions, searchQuery, searchMode, filterDateType, filterStartDate, filterEndDate, filterRegion, selectedUnits, selectedTags, exactProductNamesSet]);
+  }, [positions, searchQuery, searchMode, filterDateType, filterStartDate, filterEndDate, filterRegion, selectedUnits, selectedTags, onlyShowNoted, positionNotes, exactProductNamesSet]);
 
   // ── Danh sách Đơn vị tính (ĐVT) & Mã phụ (Tag) liên quan đến kết quả tìm kiếm hiện tại ──
   const { availableUnits, availableTags } = useMemo(() => {
@@ -3497,10 +3636,12 @@ export default function WarehouseMapScreen({
 
       const subItems = getPositionProductItems(p);
       const pTags = (p.tags && Array.isArray(p.tags) ? p.tags : []).filter(
-        t => t && !String(t).startsWith('MERGED_')
+        t => t && !String(t).startsWith('MERGED_') && !String(t).startsWith('SPLIT_')
       );
+      const includeNoTag = selectedTags.includes('__NO_TAG__');
       const posMatchesSelectedTag =
         !normSelectedTagSet ||
+        (includeNoTag && pTags.length === 0) ||
         pTags.some(t => normSelectedTagSet.has(normalizeSearchString(String(t), true)));
 
       // 1. Gom Đơn vị tính (ĐVT)
@@ -3537,8 +3678,8 @@ export default function WarehouseMapScreen({
         });
       }
 
-      // 2. Gom Mã phụ (Tags) liên quan
-      if (pTags.length > 0) {
+      // 2. Gom Mã phụ (Tags) liên quan (bao gồm trường hợp Không có mã phụ)
+      {
         const subsForUnit = subItems.filter(sub => {
           if (hasQuery && isExactProductQuery && sub.name !== q) return false;
           if (
@@ -3563,10 +3704,11 @@ export default function WarehouseMapScreen({
           const posUnit =
             subsForUnit.length > 0 ? subsForUnit[0].unit : getCleanUnitCategory(p.unit);
 
-          pTags.forEach(rawTag => {
-            const cleanT = String(rawTag).trim();
+          const tagsToCollect = pTags.length > 0 ? pTags : ['__NO_TAG__'];
+          tagsToCollect.forEach(rawTag => {
+            const cleanT = rawTag === '__NO_TAG__' ? '__NO_TAG__' : String(rawTag).trim();
             if (!cleanT) return;
-            const tKey = cleanT.toUpperCase();
+            const tKey = cleanT === '__NO_TAG__' ? '__NO_TAG__' : cleanT.toUpperCase();
             const existing = tagMap.get(tKey);
             if (existing) {
               existing.count++;
@@ -3603,7 +3745,11 @@ export default function WarehouseMapScreen({
           unitsMap,
           productNames: Array.from(prodSet),
         }))
-        .sort((a, b) => b.count - a.count) as AvailableTagOption[],
+        .sort((a, b) => {
+          if (a.tag === '__NO_TAG__') return -1;
+          if (b.tag === '__NO_TAG__') return 1;
+          return b.count - a.count;
+        }) as AvailableTagOption[],
     };
   }, [
     positions,
@@ -4430,6 +4576,9 @@ export default function WarehouseMapScreen({
         onSetCollapsed={setIsSearchCollapsed}
         matchCount={matchingPositions.length}
         onClearAll={handleClearAllSearchAndFilters}
+        onlyShowNoted={onlyShowNoted}
+        onToggleOnlyShowNoted={handleToggleOnlyShowNoted}
+        notedCount={notedCount}
       />
 
       {/* ── BỘ THỐNG KÊ KẾT QUẢ TÌM KIẾM THEO KHO (SEARCH STATS PANEL - CHUẨN WEB /SCANNER) ── */}
@@ -4450,10 +4599,13 @@ export default function WarehouseMapScreen({
                     <>
                       <Text style={{ color: '#94a3b8' }}>Lọc theo: </Text>
                       <Text style={{ color: '#fcd34d', fontWeight: '800' }}>
-                        {(filterStartDate || filterEndDate)
-                          ? DATE_FILTER_OPTIONS.find(o => o.id === filterDateType)?.shortLabel
-                          : ''}
-                        {filterRegion !== 'all' ? ` · Vùng ${filterRegion}` : ''}
+                        {[
+                          onlyShowNoted ? 'Vị trí đã ghi chú' : '',
+                          (filterStartDate || filterEndDate)
+                            ? DATE_FILTER_OPTIONS.find(o => o.id === filterDateType)?.shortLabel
+                            : '',
+                          filterRegion !== 'all' ? `Vùng ${filterRegion}` : '',
+                        ].filter(Boolean).join(' · ')}
                       </Text>
                     </>
                   )}

@@ -294,11 +294,11 @@ export default function WarehouseAdjustmentDraftModal({
         } else {
           Alert.alert(
             'Không dịch được',
-            'AI không nghe rõ hoặc chưa có kết nối — file vẫn được giữ an toàn trên máy.'
+            'Không nghe rõ hoặc chưa có kết nối — file vẫn được giữ an toàn trên máy.'
           );
         }
       } catch (err: any) {
-        Alert.alert('Lỗi dịch AI', err?.message || 'Không thể dịch đoạn ghi âm — file vẫn được giữ trên máy.');
+        Alert.alert('Lỗi dịch giọng nói', err?.message || 'Không thể dịch đoạn ghi âm — file vẫn được giữ trên máy.');
       } finally {
         setTranscribingVoiceKey(null);
       }
@@ -1754,7 +1754,7 @@ export default function WarehouseAdjustmentDraftModal({
               onChangeText={setNote}
               onFocus={handleNoteFocus}
               onBlur={handleNoteBlur}
-              placeholder="Nhập hoặc bấm Micro nói để AI dịch ghi chú..."
+              placeholder="Nhập hoặc bấm Micro nói để tự động ghi chú..."
               placeholderTextColor="#64748b"
               multiline
             />

@@ -88,6 +88,7 @@ export interface DeliveryShift {
   simple_plan_code?: string | null;
   simple_plan_name?: string | null;
   simple_plan_lot_code?: string | null;
+  simple_plan_parent_path?: string | null;
   summary_data?: {
     job_name?: string;
     job_notes?: string | null;
@@ -116,6 +117,9 @@ export interface SubShift {
   closed_by?: string | null;
   closed_by_name?: string | null;
   notes?: string | null;
+  simple_plan_id?: string | null;
+  simple_plan_code?: string | null;
+  simple_plan_name?: string | null;
   summary_data?: any;
 }
 
@@ -382,31 +386,74 @@ async function attachSimplePlanNames(supabase: any, shifts: DeliveryShift[]): Pr
   );
   if (planIds.length === 0) return shifts;
   try {
-    const { data, error } = await withNetworkTimeout(
-      supabase.from('simple_production_plans').select('id, code, name, production_lot_code').in('id', planIds),
-      1500
-    ) as any;
-    if (error || !Array.isArray(data)) return shifts;
-    const map: Record<string, { code?: string | null; name?: string | null; lotCode?: string | null }> = {};
-    for (const p of data) {
-      if (p?.id && (p?.code || p?.name || p?.production_lot_code)) {
-        map[p.id] = {
-          code: p.code || null,
-          name: p.name || null,
-          lotCode: p.production_lot_code || null,
-        };
+    const planById = new Map<
+      string,
+      {
+        id: string;
+        parent_id?: string | null;
+        plan_level?: string | null;
+        period_label?: string | null;
+        code?: string | null;
+        name?: string | null;
+        production_lot_code?: string | null;
       }
+    >();
+
+    let pendingIds = [...planIds];
+    for (let depth = 0; depth < 4 && pendingIds.length > 0; depth++) {
+      const { data, error } = (await withNetworkTimeout(
+        supabase
+          .from('simple_production_plans')
+          .select('id, parent_id, plan_level, period_label, code, name, production_lot_code')
+          .in('id', pendingIds),
+        1500
+      )) as any;
+      if (error || !Array.isArray(data) || data.length === 0) break;
+
+      const nextIds = new Set<string>();
+      for (const p of data) {
+        if (!p?.id) continue;
+        planById.set(p.id, p);
+        if (p.parent_id && !planById.has(p.parent_id)) {
+          nextIds.add(p.parent_id);
+        }
+      }
+      pendingIds = Array.from(nextIds);
     }
-    return shifts.map(s =>
-      s.simple_plan_id && map[s.simple_plan_id]
-        ? {
-            ...s,
-            simple_plan_code: map[s.simple_plan_id].code || null,
-            simple_plan_name: map[s.simple_plan_id].name || null,
-            simple_plan_lot_code: map[s.simple_plan_id].lotCode || null,
-          }
-        : s
-    );
+
+    const formatShortAncestor = (p: {
+      name?: string | null;
+      period_label?: string | null;
+      plan_level?: string | null;
+    }) => (p.name || p.period_label || '').trim();
+
+    const buildParentPath = (id: string): string | null => {
+      const chain: string[] = [];
+      const visited = new Set<string>([id]);
+      let cur = planById.get(id);
+      while (cur?.parent_id) {
+        if (visited.has(cur.parent_id)) break;
+        const parent = planById.get(cur.parent_id);
+        if (!parent) break;
+        visited.add(parent.id);
+        const lbl = formatShortAncestor(parent);
+        if (lbl) chain.unshift(lbl);
+        cur = parent;
+      }
+      return chain.length > 0 ? chain.join(' › ') : null;
+    };
+
+    return shifts.map(s => {
+      const p = s.simple_plan_id ? planById.get(s.simple_plan_id) : null;
+      if (!p) return s;
+      return {
+        ...s,
+        simple_plan_code: p.code || null,
+        simple_plan_name: p.name || null,
+        simple_plan_lot_code: p.production_lot_code || null,
+        simple_plan_parent_path: buildParentPath(p.id),
+      };
+    });
   } catch {
     return shifts;
   }
@@ -1944,8 +1991,35 @@ export async function getSubShifts(shiftId: string): Promise<SubShift[]> {
     );
 
     if (!error && Array.isArray(data)) {
-      await setCachedSubShifts(shiftId, data);
-      return data;
+      let list: SubShift[] = data;
+      const subPlanIds = Array.from(
+        new Set(list.map(ss => ss.simple_plan_id).filter((id): id is string => Boolean(id)))
+      );
+      if (subPlanIds.length > 0) {
+        try {
+          const { data: plansData } = (await withNetworkTimeout(
+            supabase.from('simple_production_plans').select('id, code, name').in('id', subPlanIds),
+            1200
+          )) as any;
+          if (Array.isArray(plansData)) {
+            const pMap = new Map<string, { code?: string | null; name?: string | null }>();
+            for (const p of plansData) pMap.set(p.id, { code: p.code, name: p.name });
+            list = list.map(ss =>
+              ss.simple_plan_id && pMap.has(ss.simple_plan_id)
+                ? {
+                    ...ss,
+                    simple_plan_code: pMap.get(ss.simple_plan_id)?.code || null,
+                    simple_plan_name: pMap.get(ss.simple_plan_id)?.name || null,
+                  }
+                : ss
+            );
+          }
+        } catch {
+          // Bỏ qua nếu mạng chậm
+        }
+      }
+      await setCachedSubShifts(shiftId, list);
+      return list;
     }
   } catch (error) {
     setKnownOffline(true);
@@ -1953,6 +2027,91 @@ export async function getSubShifts(shiftId: string): Promise<SubShift[]> {
   }
 
   return cached;
+}
+
+export interface SimplePlanOptionLite {
+  id: string;
+  parent_id: string | null;
+  code: string;
+  name: string;
+  depth: number;
+}
+
+export async function getScopedSimplePlansForSubShift(
+  parentPlanId?: string | null
+): Promise<SimplePlanOptionLite[]> {
+  if (isOfflineDetected()) return [];
+  try {
+    const baseSys = await getCurrentSystemCode();
+    const cleanCode = (baseSys || '').trim().replace(/__solieu$/, '');
+    if (!cleanCode) return [];
+    const supabase = await getSupabaseClient();
+    const { data, error } = (await withNetworkTimeout(
+      supabase
+        .from('simple_production_plans')
+        .select('id, parent_id, code, name, status, created_at')
+        .eq('system_code', cleanCode)
+        .order('created_at', { ascending: false })
+        .limit(300),
+      2000
+    )) as any;
+    if (error || !Array.isArray(data)) return [];
+
+    const activeList = data.filter((p: any) => p.status !== 'COMPLETED' && p.status !== 'CANCELLED');
+    const childrenMap = new Map<string, any[]>();
+    for (const p of activeList) {
+      if (!p.parent_id) continue;
+      const arr = childrenMap.get(p.parent_id) || [];
+      arr.push(p);
+      childrenMap.set(p.parent_id, arr);
+    }
+
+    const out: SimplePlanOptionLite[] = [];
+    const visited = new Set<string>();
+    const walk = (item: any, depth: number) => {
+      if (visited.has(item.id)) return;
+      visited.add(item.id);
+      out.push({
+        id: item.id,
+        parent_id: item.parent_id || null,
+        code: item.code || '',
+        name: item.name || '',
+        depth,
+      });
+      for (const kid of childrenMap.get(item.id) || []) {
+        walk(kid, depth + 1);
+      }
+    };
+
+    if (parentPlanId) {
+      for (const kid of childrenMap.get(parentPlanId) || []) {
+        walk(kid, 0);
+      }
+      return out;
+    }
+
+    const byId = new Set(activeList.map((p: any) => p.id));
+    for (const p of activeList) {
+      if (!p.parent_id || !byId.has(p.parent_id)) {
+        walk(p, 0);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function linkSubShiftToSimplePlan(
+  subShiftId: string,
+  planId: string | null
+): Promise<void> {
+  const supabase = await getSupabaseClient();
+  const { error } = (await withNetworkTimeout(
+    supabase.from('delivery_sub_shifts').update({ simple_plan_id: planId }).eq('id', subShiftId),
+    2500
+  )) as any;
+  if (error) throw error;
 }
 
 // 10.1 Đăng ký người dùng tham gia công việc (chạy ngầm khi có mạng)

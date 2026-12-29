@@ -622,8 +622,8 @@ export async function syncOfflineInventoryVoicesForSessionApp(params: {
     const batchNo = Math.floor(b / VOICE_BATCH_SIZE) + 1;
     params.onProgress?.(
       totalBatches > 1
-        ? `Đang gửi lô ${batchNo}/${totalBatches} (${batch.length} ghi âm) lên Drive & AI...`
-        : `Đang tải & dịch AI ${batch.length} ghi âm kiểm kê...`
+        ? `Đang gửi lô ${batchNo}/${totalBatches} (${batch.length} ghi âm) lên Drive để dịch...`
+        : `Đang tải & dịch ${batch.length} ghi âm kiểm kê...`
     );
 
     const loadedItems: {

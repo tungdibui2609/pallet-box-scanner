@@ -12,6 +12,8 @@ export type ThemeTabKey =
   | 'work'
   | 'scanner'
   | 'inventory'
+  | 'document_scan'
+  | 'ai_chat'
   | 'settings';
 
 export type TabThemesMap = Record<ThemeTabKey, ThemeMode>;
@@ -73,6 +75,20 @@ export const THEME_TAB_META: {
     color: '#059669',
   },
   {
+    key: 'document_scan',
+    label: 'Scan Tài Liệu (Drive)',
+    desc: 'Quét giấy từ máy scan NAPS2 & lưu PDF lên Google Drive',
+    icon: 'scan-circle',
+    color: '#2563eb',
+  },
+  {
+    key: 'ai_chat',
+    label: 'Trợ Lý Kho',
+    desc: 'Hỏi đáp tồn kho, nhập xuất, đọc hóa đơn & xuất Excel',
+    icon: 'sparkles',
+    color: '#7c3aed',
+  },
+  {
     key: 'settings',
     label: 'Cài Đặt & Hệ Thống',
     desc: 'Cấu hình phân hệ kho, đồng bộ & tài khoản',
@@ -89,6 +105,8 @@ export const DEFAULT_TAB_THEMES: TabThemesMap = {
   work: 'light',
   scanner: 'light',
   inventory: 'light',
+  document_scan: 'light',
+  ai_chat: 'light',
   settings: 'light',
 };
 
@@ -324,6 +342,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         work: nextMode,
         scanner: nextMode,
         inventory: nextMode,
+        document_scan: nextMode,
+        ai_chat: nextMode,
         settings: nextMode,
       };
       setTabThemes(next);

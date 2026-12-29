@@ -911,7 +911,7 @@ export async function submitStampPhotoToQueue(params: SubmitStampQueueParams): P
     success: true,
     message: driveFileId
       ? `Đã lưu ảnh lên Google Drive (CON_DAU) và gửi Pallet ${cleanStt} thành công!`
-      : `Đã gửi ảnh Pallet ${cleanStt} lên hàng đợi giải mã AI thành công!`,
+      : `Đã gửi ảnh Pallet ${cleanStt} lên hàng đợi giải mã thành công!`,
     isGoogleDrive: !!driveFileId,
     item: inserted,
   };

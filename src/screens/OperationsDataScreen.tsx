@@ -1879,10 +1879,11 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                     <Text style={styles.jobLabel} numberOfLines={1}>
                       Công việc {openShifts.length > 1 ? `(${openShifts.length} đang mở)` : ''}
                       {(selectedShift?.simple_plan_code || selectedShift?.simple_plan_lot_code || selectedShift?.simple_plan_name)
-                        ? ` • KHSX: ${[
-                            selectedShift?.simple_plan_code,
+                        ? ` • ${[
+                            selectedShift?.simple_plan_parent_path
+                              ? `${selectedShift.simple_plan_parent_path} › ${selectedShift.simple_plan_name || selectedShift.simple_plan_code || ''}`
+                              : selectedShift?.simple_plan_name || selectedShift?.simple_plan_code,
                             selectedShift?.simple_plan_lot_code ? `Lô: ${selectedShift.simple_plan_lot_code}` : null,
-                            selectedShift?.simple_plan_name,
                           ]
                             .filter(Boolean)
                             .join(' • ')}`
@@ -1984,7 +1985,9 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                             }}
                           >
                             <Text style={{ fontSize: 10, fontWeight: '700', color: '#c2410c' }} numberOfLines={1}>
-                              {[s.simple_plan_code, s.simple_plan_name].filter(Boolean).join(' • ')}
+                              {s.simple_plan_parent_path
+                                ? `${s.simple_plan_parent_path} › ${s.simple_plan_name || s.simple_plan_code || ''}`
+                                : [s.simple_plan_code, s.simple_plan_name].filter(Boolean).join(' • ')}
                             </Text>
                           </View>
                         )}
@@ -2622,7 +2625,7 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                                     activeOpacity={0.7}
                                   >
                                     <View style={{ flex: 1 }}>
-                                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                                         <Text style={styles.subShiftCardTitle}>
                                           Lần chốt ca tạm #{ss.sub_shift_number}
                                         </Text>
@@ -2631,6 +2634,26 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                                             {ssRecords.length} đợt
                                           </Text>
                                         </View>
+                                        {!!ss.simple_plan_name && (
+                                          <View
+                                            style={{
+                                              paddingHorizontal: 6,
+                                              paddingVertical: 2,
+                                              borderRadius: 6,
+                                              backgroundColor: '#fff7ed',
+                                              borderWidth: 1,
+                                              borderColor: '#fed7aa',
+                                              maxWidth: 160,
+                                            }}
+                                          >
+                                            <Text
+                                              style={{ fontSize: 10, fontWeight: '700', color: '#c2410c' }}
+                                              numberOfLines={1}
+                                            >
+                                              {ss.simple_plan_name}
+                                            </Text>
+                                          </View>
+                                        )}
                                       </View>
                                       <Text style={styles.subShiftRangeText}>
                                         <Ionicons name="time-outline" size={11} color="#94a3b8" /> {formatCompactRange(ss.from_time, ss.to_time)}
@@ -2914,21 +2937,79 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                       <View style={styles.summaryTabContainer}>
                         {/* 1. Chi tiết theo Mặt hàng */}
                         {(() => {
-                          const prodMap: Record<string, { name: string; unit: string; lotCode: string; inQty: number; outQty: number }> = {};
+                          type NoteBucket = { note: string; inQty: number; outQty: number };
+                          type LotBucket = {
+                            lotCode: string;
+                            inQty: number;
+                            outQty: number;
+                            notesMap: Record<string, NoteBucket>;
+                          };
+                          const prodMap: Record<
+                            string,
+                            {
+                              name: string;
+                              unit: string;
+                              inQty: number;
+                              outQty: number;
+                              lotsMap: Record<string, LotBucket>;
+                              unassignedNotesMap: Record<string, NoteBucket>;
+                            }
+                          > = {};
                           allJournals.forEach(j => {
                             const name = (j.item_name || '').trim();
                             if (!name) return;
                             const rawUnit = (j.unit || 'Thùng (20kg)').trim();
                             const u = standardizeUnitLabel(rawUnit);
-                            const lotCode = extractLotCodeFromNotes(j.notes);
-                            const key = lotCode ? `${name}___${u}___LOT_${lotCode}` : `${name}___${u}`;
-                            if (!prodMap[key]) prodMap[key] = { name, unit: u, lotCode, inQty: 0, outQty: 0 };
+                            const key = `${name}___${u}`;
+                            if (!prodMap[key]) {
+                              prodMap[key] = { name, unit: u, inQty: 0, outQty: 0, lotsMap: {}, unassignedNotesMap: {} };
+                            }
                             const isImport = j.to_department === 'Kho' || (j.notes && j.notes.includes('Nhập kho'));
                             const qty = Number(j.quantity_sent || (j as any).result_quantity || 0);
                             if (isImport) prodMap[key].inQty += qty;
                             else prodMap[key].outQty += qty;
+
+                            const lotCode = extractLotCodeFromNotes(j.notes);
+                            const userNote = cleanUserNotes(j.notes);
+
+                            if (lotCode) {
+                              const lKey = lotCode.toLowerCase();
+                              if (!prodMap[key].lotsMap[lKey]) {
+                                prodMap[key].lotsMap[lKey] = { lotCode, inQty: 0, outQty: 0, notesMap: {} };
+                              }
+                              if (isImport) prodMap[key].lotsMap[lKey].inQty += qty;
+                              else prodMap[key].lotsMap[lKey].outQty += qty;
+
+                              if (userNote) {
+                                const nKey = userNote.toLowerCase();
+                                if (!prodMap[key].lotsMap[lKey].notesMap[nKey]) {
+                                  prodMap[key].lotsMap[lKey].notesMap[nKey] = { note: userNote, inQty: 0, outQty: 0 };
+                                }
+                                if (isImport) prodMap[key].lotsMap[lKey].notesMap[nKey].inQty += qty;
+                                else prodMap[key].lotsMap[lKey].notesMap[nKey].outQty += qty;
+                              }
+                            } else if (userNote) {
+                              const nKey = userNote.toLowerCase();
+                              if (!prodMap[key].unassignedNotesMap[nKey]) {
+                                prodMap[key].unassignedNotesMap[nKey] = { note: userNote, inQty: 0, outQty: 0 };
+                              }
+                              if (isImport) prodMap[key].unassignedNotesMap[nKey].inQty += qty;
+                              else prodMap[key].unassignedNotesMap[nKey].outQty += qty;
+                            }
                           });
-                          const list = Object.values(prodMap);
+                          const list = Object.values(prodMap).map(item => ({
+                            name: item.name,
+                            unit: item.unit,
+                            inQty: item.inQty,
+                            outQty: item.outQty,
+                            lotBreakdown: Object.values(item.lotsMap).map(lb => ({
+                              lotCode: lb.lotCode,
+                              inQty: lb.inQty,
+                              outQty: lb.outQty,
+                              notedList: Object.values(lb.notesMap),
+                            })),
+                            unassignedNotes: Object.values(item.unassignedNotesMap),
+                          }));
 
                           return (
                             <View style={styles.accordionCard}>
@@ -2963,21 +3044,104 @@ export default function OperationsDataScreen({ isActive = true }: OperationsData
                                         <Text style={[styles.summaryTh, { flex: 1, textAlign: 'right', color: colors.danger }]}>Xuất (-)</Text>
                                       </View>
                                       {list.map((row, rIdx) => (
-                                        <View key={`${row.name}_${row.unit}_${row.lotCode}_${rIdx}`} style={styles.summaryTableRow}>
-                                          <View style={{ flex: 3 }}>
+                                        <View key={`${row.name}_${row.unit}_${rIdx}`} style={styles.summaryTableRow}>
+                                          <View style={{ flex: 3, paddingRight: 4 }}>
                                             <Text style={[styles.summaryTd, { fontWeight: '700', color: colors.text }]} numberOfLines={2}>
                                               {row.name}
                                             </Text>
-                                            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
-                                              <Text style={{ fontSize: 10, color: colors.primarySoftText, fontWeight: '800' }}>
-                                                {row.unit}
-                                              </Text>
-                                              {!!row.lotCode && (
-                                                <Text style={{ fontSize: 10, color: '#a78bfa', fontWeight: '800' }}>
-                                                  • Lô: {row.lotCode}
-                                                </Text>
-                                              )}
-                                            </View>
+                                            <Text style={{ fontSize: 10, color: colors.primarySoftText, fontWeight: '800', marginTop: 2 }}>
+                                              {row.unit}
+                                            </Text>
+                                            {(row.lotBreakdown.length > 0 || row.unassignedNotes.length > 0) && (
+                                              <View style={{ marginTop: 5, gap: 4 }}>
+                                                {row.lotBreakdown.map((lb, lIdx) => (
+                                                  <View
+                                                    key={`${lb.lotCode}_${lIdx}`}
+                                                    style={{
+                                                      paddingHorizontal: 7,
+                                                      paddingVertical: 4,
+                                                      borderRadius: 7,
+                                                      backgroundColor: 'rgba(139, 92, 246, 0.14)',
+                                                      borderLeftWidth: 2.5,
+                                                      borderLeftColor: '#8b5cf6',
+                                                      gap: 3,
+                                                    }}
+                                                  >
+                                                    <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5 }}>
+                                                      <Text style={{ fontSize: 10.5, color: isDark ? '#c4b5fd' : '#6d28d9', fontWeight: '800' }}>
+                                                        Lô: {lb.lotCode}
+                                                      </Text>
+                                                      {lb.inQty > 0 && (
+                                                        <Text style={{ fontSize: 10.5, color: colors.success, fontWeight: '800' }}>
+                                                          +{lb.inQty}
+                                                        </Text>
+                                                      )}
+                                                      {lb.outQty > 0 && (
+                                                        <Text style={{ fontSize: 10.5, color: colors.danger, fontWeight: '800' }}>
+                                                          -{lb.outQty}
+                                                        </Text>
+                                                      )}
+                                                    </View>
+                                                    {lb.notedList.map((nItem, nIdx) => (
+                                                      <View
+                                                        key={`${nItem.note}_${nIdx}`}
+                                                        style={{
+                                                          flexDirection: 'row',
+                                                          alignItems: 'center',
+                                                          flexWrap: 'wrap',
+                                                          gap: 4,
+                                                          paddingLeft: 8,
+                                                        }}
+                                                      >
+                                                        <Text style={{ fontSize: 10, color: isDark ? '#fbbf24' : '#b45309', fontWeight: '700' }}>
+                                                          ↳ 💬 {nItem.note}:
+                                                        </Text>
+                                                        {nItem.inQty > 0 && (
+                                                          <Text style={{ fontSize: 10, color: colors.success, fontWeight: '800' }}>
+                                                            +{nItem.inQty}
+                                                          </Text>
+                                                        )}
+                                                        {nItem.outQty > 0 && (
+                                                          <Text style={{ fontSize: 10, color: colors.danger, fontWeight: '800' }}>
+                                                            -{nItem.outQty}
+                                                          </Text>
+                                                        )}
+                                                      </View>
+                                                    ))}
+                                                  </View>
+                                                ))}
+                                                {row.unassignedNotes.map((nItem, nIdx) => (
+                                                  <View
+                                                    key={`${nItem.note}_${nIdx}`}
+                                                    style={{
+                                                      flexDirection: 'row',
+                                                      alignItems: 'center',
+                                                      flexWrap: 'wrap',
+                                                      gap: 4,
+                                                      paddingHorizontal: 7,
+                                                      paddingVertical: 3,
+                                                      borderRadius: 6,
+                                                      backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                                                      alignSelf: 'flex-start',
+                                                    }}
+                                                  >
+                                                    <Text style={{ fontSize: 10, color: isDark ? '#fbbf24' : '#b45309', fontWeight: '700' }}>
+                                                      💬 {nItem.note}:
+                                                    </Text>
+                                                    {nItem.inQty > 0 && (
+                                                      <Text style={{ fontSize: 10, color: colors.success, fontWeight: '800' }}>
+                                                        +{nItem.inQty}
+                                                      </Text>
+                                                    )}
+                                                    {nItem.outQty > 0 && (
+                                                      <Text style={{ fontSize: 10, color: colors.danger, fontWeight: '800' }}>
+                                                        -{nItem.outQty}
+                                                      </Text>
+                                                    )}
+                                                  </View>
+                                                ))}
+                                              </View>
+                                            )}
                                           </View>
                                           <Text style={[styles.summaryTd, { flex: 1, textAlign: 'right', color: colors.success, fontWeight: '800' }]}>+{row.inQty}</Text>
                                           <Text style={[styles.summaryTd, { flex: 1, textAlign: 'right', color: colors.danger, fontWeight: '800' }]}>-{row.outQty}</Text>

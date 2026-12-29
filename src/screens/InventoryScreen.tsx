@@ -1708,7 +1708,7 @@ export default function InventoryScreen({ isActive }: { isActive?: boolean } = {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       showToast(
         syncedVoicesCount > 0
-          ? `Đã lưu Drive & dịch AI ${syncedVoicesCount} ghi âm + đồng bộ ${itemsToUpsert.length} vị trí!`
+          ? `Đã lưu Drive & dịch ${syncedVoicesCount} ghi âm + đồng bộ ${itemsToUpsert.length} vị trí!`
           : `Đã đồng bộ ${itemsToUpsert.length} vị trí lên hệ thống!`,
         'success'
       );
@@ -2042,12 +2042,12 @@ export default function InventoryScreen({ isActive }: { isActive?: boolean } = {
       if (res.text || res.voiceUrl) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         await handleSaveVoiceResult(sId, res.text, res.voiceUrl, voiceKey);
-        showToast(res.text ? 'Đã dịch AI & lưu Drive thành công!' : 'Đã tải file ghi âm lên Drive!', 'success');
+        showToast(res.text ? 'Đã dịch giọng nói & lưu Drive thành công!' : 'Đã tải file ghi âm lên Drive!', 'success');
       } else {
-        showToast('AI không nghe rõ hoặc chưa có kết nối — file vẫn giữ lại trên máy.', 'warning');
+        showToast('Không nghe rõ hoặc chưa có kết nối — file vẫn giữ lại trên máy.', 'warning');
       }
     } catch {
-      showToast('Lỗi kết nối khi dịch AI — file vẫn được giữ an toàn trên máy.', 'error');
+      showToast('Lỗi kết nối khi dịch giọng nói — file vẫn được giữ an toàn trên máy.', 'error');
     } finally {
       setTranscribingVoicesMap(prev => {
         const next = { ...prev };
