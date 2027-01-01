@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LegacyFileSystem from 'expo-file-system/legacy';
 import { getSupabaseClient } from './supabase';
 import { getProductsFromCache } from './database';
+import { getDocumentScanWebUrl } from './documentScanService';
 import {
   normalizeWarehouseVoiceText,
   WAREHOUSE_VOICE_CONTEXT_STRINGS,
@@ -528,6 +529,115 @@ async function callGeminiBatchAudio(
   return {};
 }
 
+async function callWebTinyAsrSingleApp(params: {
+  audioBase64: string;
+  mimeType: string;
+  systemCode: string;
+  companyId?: string | null;
+  sessionId: string;
+  sessionName?: string | null;
+  positionId: string;
+  positionCode?: string | null;
+  vocabulary: string[];
+  saveToServer: boolean;
+  rootFolderOverride?: string | null;
+}): Promise<{ text: string; voiceUrl: string | null; driveEnabled: boolean } | null> {
+  try {
+    const webUrl = (await getDocumentScanWebUrl()).replace(/\/+$/, '');
+    if (!webUrl.startsWith('http')) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    try {
+      const res = await fetch(`${webUrl}/api/voice-transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: params.audioBase64,
+          mimeType: params.mimeType,
+          systemCode: params.systemCode,
+          companyId: params.companyId || null,
+          sessionId: params.sessionId,
+          sessionName: params.sessionName || null,
+          positionId: params.positionId,
+          positionCode: params.positionCode || null,
+          saveToServer: params.saveToServer,
+          rootFolderOverride: params.rootFolderOverride || null,
+          vocabulary: params.vocabulary,
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      const rawText = String(json?.text || '').trim();
+      return {
+        text: rawText ? normalizeWarehouseVoiceText(rawText) : '',
+        voiceUrl: json?.voiceUrl ? String(json.voiceUrl) : null,
+        driveEnabled: Boolean(json?.driveEnabled),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function callWebTinyAsrBatchApp(params: {
+  items: { itemId: string; positionId: string; positionCode?: string | null; audioBase64: string; mimeType: string }[];
+  systemCode: string;
+  companyId?: string | null;
+  sessionId: string;
+  sessionName?: string | null;
+  vocabulary: string[];
+  saveToServer: boolean;
+  rootFolderOverride?: string | null;
+}): Promise<{
+  results: { itemId: string; positionId: string; text: string; voiceUrl: string | null }[];
+  driveEnabled: boolean;
+} | null> {
+  try {
+    const webUrl = (await getDocumentScanWebUrl()).replace(/\/+$/, '');
+    if (!webUrl.startsWith('http')) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45_000);
+    try {
+      const res = await fetch(`${webUrl}/api/voice-transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: params.items,
+          systemCode: params.systemCode,
+          companyId: params.companyId || null,
+          sessionId: params.sessionId,
+          sessionName: params.sessionName || null,
+          saveToServer: params.saveToServer,
+          rootFolderOverride: params.rootFolderOverride || null,
+          vocabulary: params.vocabulary,
+        }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      if (!Array.isArray(json?.results)) return null;
+      return {
+        results: json.results.map((r: any) => ({
+          itemId: String(r?.itemId || ''),
+          positionId: String(r?.positionId || ''),
+          text: String(r?.text || '').trim(),
+          voiceUrl: r?.voiceUrl ? String(r.voiceUrl) : null,
+        })),
+        driveEnabled: Boolean(json?.driveEnabled),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
 export async function processSingleVoiceOnlineApp(params: {
   localUri: string;
   mimeType?: string;
@@ -546,13 +656,34 @@ export async function processSingleVoiceOnlineApp(params: {
   });
   const mimeType = params.mimeType || 'audio/mp4';
 
-  const [{ driveCfg, geminiCfg }, cachedAliases] = await Promise.all([
-    fetchVoiceConfigsFromSupabase(params.systemCode, params.companyId),
-    getCachedProductAliasesVocab(params.systemCode),
-  ]);
+  const cachedAliases = await getCachedProductAliasesVocab(params.systemCode);
   const combinedVocab = Array.from(
     new Set([...(params.vocabulary || []), ...cachedAliases])
   ).slice(0, 50);
+
+  // 1. Ưu tiên gọi API /api/voice-transcribe của Web Server (chạy TinyASR Local + Từ điển giọng nói kho)
+  const tinyRes = await callWebTinyAsrSingleApp({
+    audioBase64,
+    mimeType,
+    systemCode: params.systemCode,
+    companyId: params.companyId,
+    sessionId: params.sessionId,
+    sessionName: params.sessionName,
+    positionId: params.positionId,
+    positionCode: params.positionCode,
+    vocabulary: combinedVocab,
+    saveToServer: !params.skipDriveUpload,
+    rootFolderOverride: params.rootFolderOverride || null,
+  });
+  if (tinyRes && (tinyRes.text || tinyRes.voiceUrl)) {
+    return tinyRes;
+  }
+
+  // 2. Fallback an toàn nếu không nối được server web
+  const { driveCfg, geminiCfg } = await fetchVoiceConfigsFromSupabase(
+    params.systemCode,
+    params.companyId
+  );
 
   const [voiceUrl, textMap] = await Promise.all([
     params.skipDriveUpload
@@ -644,48 +775,79 @@ export async function syncOfflineInventoryVoicesForSessionApp(params: {
 
     if (loadedItems.length === 0) continue;
 
-    // Giới hạn 3 luồng upload Drive song song (kèm retry 3 lần) để tránh Google Apps Script cold-start làm rớt file đầu tiên
-    const [driveUrls, geminiMap] = await Promise.all([
-      mapWithConcurrency(loadedItems, 3, ({ item, audioBase64 }) =>
-        uploadSingleAudioToDrive(driveCfg, {
-          audioBase64,
-          mimeType: item.mimeType,
-          systemCode: params.systemCode,
-          sessionId: params.sessionId,
-          sessionName: params.sessionName,
-          positionId: item.positionId,
-          positionCode: params.positionCodeById?.[item.positionId] || null,
-          rootFolderOverride: params.rootFolderOverride || null,
-        })
-      ),
-      callGeminiBatchAudio(
-        geminiCfg,
-        loadedItems.map(({ item, audioBase64 }) => ({
-          itemId: item.key,
-          audioBase64,
-          mimeType: item.mimeType,
-        })),
-        combinedVocab
-      ),
-    ]);
+    // 1. Ưu tiên gửi nguyên lô qua Web Server (/api/voice-transcribe -> TinyASR Local + Google Drive + Từ điển kho)
+    const webBatchRes = await callWebTinyAsrBatchApp({
+      items: loadedItems.map(({ item, audioBase64 }) => ({
+        itemId: item.key,
+        positionId: item.positionId,
+        positionCode: params.positionCodeById?.[item.positionId] || null,
+        audioBase64,
+        mimeType: item.mimeType,
+      })),
+      systemCode: params.systemCode,
+      companyId: params.companyId,
+      sessionId: params.sessionId,
+      sessionName: params.sessionName,
+      vocabulary: combinedVocab,
+      saveToServer: true,
+      rootFolderOverride: params.rootFolderOverride || null,
+    });
 
-    // Nếu trong lô có đoạn bị AI bỏ sót (rỗng text), tự động thử dịch lẻ 1 lần nữa cho đoạn đó
-    if (loadedItems.length > 1 && geminiCfg && geminiCfg.apiKeys.length > 0) {
-      for (const { item, audioBase64 } of loadedItems) {
-        if (!String(geminiMap[item.key] || '').trim()) {
-          try {
-            const retryMap = await callGeminiBatchAudio(
-              geminiCfg,
-              [{ itemId: item.key, audioBase64, mimeType: item.mimeType }],
-              combinedVocab
-            );
-            const retryText = String(retryMap[item.key] || '').trim();
-            if (retryText) {
-              geminiMap[item.key] = retryText;
-            }
-          } catch {}
+    let driveUrls: (string | null)[] = [];
+    let textResultMap: Record<string, string> = {};
+
+    if (webBatchRes) {
+      const byItemId = new Map(webBatchRes.results.map(r => [r.itemId, r]));
+      driveUrls = loadedItems.map(({ item }) => byItemId.get(item.key)?.voiceUrl || null);
+      for (const { item } of loadedItems) {
+        textResultMap[item.key] = byItemId.get(item.key)?.text || '';
+      }
+    } else {
+      // 2. Fallback an toàn sang luồng Drive + Gemini cũ nếu không nối được server web
+      const [fallbackDriveUrls, geminiMap] = await Promise.all([
+        mapWithConcurrency(loadedItems, 3, ({ item, audioBase64 }) =>
+          uploadSingleAudioToDrive(driveCfg, {
+            audioBase64,
+            mimeType: item.mimeType,
+            systemCode: params.systemCode,
+            sessionId: params.sessionId,
+            sessionName: params.sessionName,
+            positionId: item.positionId,
+            positionCode: params.positionCodeById?.[item.positionId] || null,
+            rootFolderOverride: params.rootFolderOverride || null,
+          })
+        ),
+        callGeminiBatchAudio(
+          geminiCfg,
+          loadedItems.map(({ item, audioBase64 }) => ({
+            itemId: item.key,
+            audioBase64,
+            mimeType: item.mimeType,
+          })),
+          combinedVocab
+        ),
+      ]);
+
+      // Nếu trong lô có đoạn bị AI bỏ sót (rỗng text), tự động thử dịch lẻ 1 lần nữa cho đoạn đó
+      if (loadedItems.length > 1 && geminiCfg && geminiCfg.apiKeys.length > 0) {
+        for (const { item, audioBase64 } of loadedItems) {
+          if (!String(geminiMap[item.key] || '').trim()) {
+            try {
+              const retryMap = await callGeminiBatchAudio(
+                geminiCfg,
+                [{ itemId: item.key, audioBase64, mimeType: item.mimeType }],
+                combinedVocab
+              );
+              const retryText = String(retryMap[item.key] || '').trim();
+              if (retryText) {
+                geminiMap[item.key] = retryText;
+              }
+            } catch {}
+          }
         }
       }
+      driveUrls = fallbackDriveUrls;
+      textResultMap = geminiMap;
     }
 
     const batchResultsByPos: Record<string, { texts: string[]; voiceUrls: string[] }> = {};
@@ -694,7 +856,7 @@ export async function syncOfflineInventoryVoicesForSessionApp(params: {
     for (let i = 0; i < loadedItems.length; i++) {
       const { item } = loadedItems[i];
       const voiceUrl = driveUrls[i] || null;
-      const rawText = String(geminiMap[item.key] || '').trim();
+      const rawText = String(textResultMap[item.key] || '').trim();
       const normalized = rawText ? normalizeWarehouseVoiceText(rawText) : '';
 
       if (normalized || voiceUrl) {
