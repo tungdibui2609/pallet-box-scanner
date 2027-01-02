@@ -223,7 +223,29 @@ function groupInventoryWarehouseData(
     const children = getChildren(zone.id);
     if (children.length === 0) return;
 
-    const isGroupingContainer = /DÃY|SẢNH|KỆ|KHU|SÀNH/i.test(zone.name || '');
+    let hasMultiMemberNumericGroupWithLevels = false;
+    if (zone.parent_id) {
+      const suffixCounts = new Map<string, number>();
+      for (const c of children) {
+        const m = (c.name || '').match(/\d+$/);
+        if (!m) continue;
+        const grandChildren = getChildren(c.id);
+        const hasLeafLevels =
+          grandChildren.length > 0 &&
+          grandChildren.every(gc => getChildren(gc.id).length === 0);
+        if (!hasLeafLevels) continue;
+        const sfx = m[0];
+        const nextCount = (suffixCounts.get(sfx) || 0) + 1;
+        suffixCounts.set(sfx, nextCount);
+        if (nextCount >= 2) {
+          hasMultiMemberNumericGroupWithLevels = true;
+          break;
+        }
+      }
+    }
+    const isGroupingContainer =
+      hasMultiMemberNumericGroupWithLevels ||
+      /D[ÃãYy]|NG[Ăă]N|S[Ảả]nh|K[Ệệ]|KHU|S[Àà]NH|PH[Òò]NG|KHOANG|H[Àà]NG|GI[Áá]|LINE|ROW|RACK|BLOCK|AISLE/i.test(zone.name || '');
 
     if (isGroupingContainer) {
       const binGroups: Record<string, ZoneItem[]> = {};

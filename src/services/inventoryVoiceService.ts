@@ -9,7 +9,7 @@ import {
 } from '../utils/voiceTextNormalizer';
 
 const OFFLINE_VOICES_KEY = 'offline_inventory_voices_v1';
-const VOICE_BATCH_SIZE = 10;
+const VOICE_BATCH_SIZE = 25;
 
 let cachedAliasVocab: { systemCode: string; fetchedAt: number; words: string[] } | null = null;
 
@@ -601,7 +601,7 @@ async function callWebTinyAsrBatchApp(params: {
     if (!webUrl.startsWith('http')) return null;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 45_000);
+    const timer = setTimeout(() => controller.abort(), 75_000);
     try {
       const res = await fetch(`${webUrl}/api/voice-transcribe`, {
         method: 'POST',
